@@ -8,6 +8,7 @@
 #include <iostream>
 #include <limits>
 #include <utility>
+#include "tinyco/scheduler.hpp"
 extern "C" void swap_context(void** from, void** to) asm("swap_context");
 extern "C" void trampoline() asm("trampoline");
 // 保存下现场到from，然后load一下之前的到to，把retptr塞上，然后ret
@@ -100,8 +101,18 @@ Coroutine::Coroutine(std::function<void()> entry, size_t stack_size)
   }
   stack_size_ = (stack_size + page_size - 1) / page_size * page_size;
   map_size_ = stack_size_ + page_size;
+  if (stack_size_ > max_size - page_size) {
+    throw std::length_error("coroutine stack size overflows");
+  }
   mapping_addr_ = ::mmap(nullptr, map_size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  ::mprotect(mapping_addr_, page_size, PROT_NONE);
+  if (mapping_addr_ == MAP_FAILED) {
+    throw std::bad_alloc();
+  }
+  auto res = ::mprotect(mapping_addr_, page_size, PROT_NONE);
+  if (res == -1) {
+    ::munmap(mapping_addr_, map_size_);
+    throw std::system_error(EACCES, std::system_category());
+  }
   auto tmp_mapping_addr_ = reinterpret_cast<uint8_t*>(mapping_addr_);
   auto top = tmp_mapping_addr_ + map_size_;  // 翻过来
   tinyco::Context context{};
@@ -114,6 +125,7 @@ Coroutine::Coroutine(std::function<void()> entry, size_t stack_size)
   std::memcpy(stack_, &context, sizeof(context));
 
   state_ = State::Ready;
+  scheduler_ = nullptr;
 }
 
 void Coroutine::Resume() {
@@ -155,7 +167,9 @@ void Coroutine::Yield() {
   if (cur_ == nullptr) {
     throw std::logic_error("yield not in coroutine");
   }
-  current_->state_ = State::Suspended;
+  if (current_->state_ == State::Running) {
+    current_->state_ = State::Suspended;
+  }
   swap_context(&cur_->stack_, &cur_->caller_stack_);
   if (cur_->cancel_requested_) {
     throw CoCancel("co cancelled");
@@ -165,33 +179,73 @@ void Coroutine::Yield() {
 bool Coroutine::HasFinished() const { return state_ == State::Finished; }
 
 Coroutine::~Coroutine() {
-  if (owner_ != std::this_thread::get_id() || state_ == State::Running || state_ == State::Suspended) {
+  if (owner_ != std::this_thread::get_id() || state_ == State::Running || state_ == State::Suspended ||
+      state_ == State::Waiting) {
     std::terminate();
   }
   if (mapping_addr_ != nullptr) {
     ::munmap(mapping_addr_, map_size_);
   }
 }
-int32_t Coroutine::StackSize() const { return stack_size_; }
+size_t Coroutine::StackSize() const { return stack_size_; }
 Coroutine::State Coroutine::GetState() const { return state_; }
+void Coroutine::SetState(State state) { state_ = state; }
+int32_t Coroutine::GetCoId() const { return co_id_; }
 void Coroutine::Cancel() {
-  if (owner_ != std::this_thread::get_id()){
+  if (owner_ != std::this_thread::get_id()) {
     throw std::logic_error("cross-thread cancel");
   }
   switch (state_) {
     case State::Ready:
       entry_ = nullptr;
       state_ = State::Finished;
+      if (this->scheduler_ != nullptr) {
+        this->scheduler_->Cancel(*this);
+      }
       break;
     case State::Suspended:
       cancel_requested_ = true;
+      if (this->scheduler_ != nullptr) {
+        this->scheduler_->Cancel(*this);
+      }
       Resume();
       break;
     case State::Running:
       cancel_requested_ = true;
       break;
+    case State::Waiting:
+      cancel_requested_ = true;
+      if (this->scheduler_ != nullptr) {
+        this->scheduler_->Cancel(*this);
+      }
+      Resume();
+      break;
+    case State::Finished:
+      break;
     default:
       break;
   }
 }
+void Coroutine::SleepFor(std::chrono::milliseconds duration) {
+  if (current_ == nullptr) {
+    throw std::logic_error("sleep not in coroutine");
+  }
+  if (current_->scheduler_ == nullptr) {
+    throw std::logic_error("sleep not in scheduler");
+  }
+  if (!current_->scheduler_->IsRunning()) {
+    throw std::logic_error("sleep not in running scheduler");
+  }
+  if (duration < std::chrono::milliseconds::zero()) {
+    throw std::invalid_argument("duration is negative");
+  }
+  if (duration == std::chrono::milliseconds::zero()) {
+    return;
+  }
+  auto deadline = std::chrono::steady_clock::now() + duration;
+  current_->state_ = State::Waiting;
+  current_->sleep_until_ = deadline;
+  Yield();
+}
+
 }  // namespace tinyco

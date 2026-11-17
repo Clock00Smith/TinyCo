@@ -15,7 +15,9 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -27,6 +29,7 @@
 
 extern "C" void* __real_mmap(void*, std::size_t, int, int, int, off_t);
 extern "C" int __real_munmap(void*, std::size_t);
+extern "C" int __real_mprotect(void*, std::size_t, int);
 
 namespace {
 
@@ -47,6 +50,8 @@ struct MappingTracker {
   bool enabled;
   bool invalid_release;
   bool capacity_exceeded;
+  bool fail_next_mmap;
+  bool fail_next_mprotect;
   std::size_t created;
   std::size_t released;
   std::size_t live_bytes;
@@ -1149,10 +1154,126 @@ void SuspendedDestructionRejected() {
   }, SIGABRT);
 }
 
+void CoroutineMustNotBeCopied() {
+  Require(!std::is_copy_constructible<Coroutine>::value &&
+              !std::is_copy_assignable<Coroutine>::value,
+          "copying a coroutine duplicates stack ownership and saved this pointers");
+}
+
+void StackAllocationFailure() {
+  RunInChild([] {
+    MappingTrackingScope tracking;
+    int live = 0;
+    std::weak_ptr<HeapResource> weak;
+    bool rejected = false;
+    {
+      auto resource = std::make_shared<HeapResource>(live);
+      weak = resource;
+      mapping_tracker.fail_next_mmap = true;
+      try {
+        Coroutine coroutine([resource] {});
+      } catch (const std::system_error& error) {
+        rejected = error.code().value() == ENOMEM;
+      } catch (const std::bad_alloc&) {
+        rejected = true;
+      }
+    }
+    Require(rejected, "mmap ENOMEM must throw rather than write through MAP_FAILED");
+    Require(!mapping_tracker.fail_next_mmap && live == 0 && weak.expired(),
+            "failed stack allocation releases entry captures");
+    RequireNoStackMappings();
+  });
+}
+
+void GuardProtectionFailure() {
+  RunInChild([] {
+    MappingTrackingScope tracking;
+    int live = 0;
+    std::weak_ptr<HeapResource> weak;
+    bool rejected = false;
+    {
+      auto resource = std::make_shared<HeapResource>(live);
+      weak = resource;
+      mapping_tracker.fail_next_mprotect = true;
+      try {
+        Coroutine coroutine([resource] {});
+      } catch (const std::system_error& error) {
+        rejected = error.code().value() == EACCES;
+      }
+    }
+    Require(rejected, "failed guard protection must throw, not return an unprotected coroutine");
+    Require(!mapping_tracker.fail_next_mprotect && live == 0 && weak.expired(),
+            "guard protection failure releases entry captures");
+    Require(mapping_tracker.created == 1, "guard protection failed after allocating one mapping");
+    RequireNoStackMappings();
+  });
+}
+
+void StackGuardSizeOverflow() {
+  RunInChild([] {
+    MappingTrackingScope tracking;
+    const long page_size_result = ::sysconf(_SC_PAGESIZE);
+    Require(page_size_result > 0, "query page size for mapping overflow");
+    const std::size_t page_size = static_cast<std::size_t>(page_size_result);
+    const std::size_t request = std::numeric_limits<std::size_t>::max() - (page_size - 1);
+    ExpectThrow<std::length_error>([&] { Coroutine coroutine([] {}, request); });
+    Require(mapping_tracker.created == 0, "guard page addition overflow rejected before mmap");
+    RequireNoStackMappings();
+  });
+}
+
+void StackStoredSizeOverflow() {
+  RunInChild([] {
+    MappingTrackingScope tracking;
+    const std::size_t request = static_cast<std::size_t>(std::numeric_limits<std::size_t>::max());
+    ExpectThrow<std::length_error>([&] { Coroutine coroutine([] {}, request); });
+    Require(mapping_tracker.created == 0, "page rounding must not truncate int32 stack and mapping sizes");
+    RequireNoStackMappings();
+  });
+}
+
+void FloatingPointControlOnUnwind() {
+  RunInChild([] {
+    for (int mode = 0; mode < 2; ++mode) {
+      Require(std::fesetround(FE_UPWARD) == 0, "set caller rounding before unwind test");
+      bool task_control_observed = false;
+      Coroutine coroutine([&] {
+        struct ObserveControl {
+          bool& observed;
+          ~ObserveControl() {
+            observed = std::fegetround() == FE_DOWNWARD &&
+                (_mm_getcsr() & _MM_ROUND_MASK) == _MM_ROUND_DOWN;
+          }
+        } observer{task_control_observed};
+        Require(std::fesetround(FE_DOWNWARD) == 0, "set task rounding before unwind");
+        if (mode == 0) {
+          throw std::runtime_error("control unwind failure");
+        }
+        Coroutine::Yield();
+      });
+      if (mode == 0) {
+        ExpectThrow<std::runtime_error>([&] { coroutine.Resume(); });
+      } else {
+        coroutine.Resume();
+        Require(std::fesetround(FE_UPWARD) == 0, "set caller rounding before cancellation");
+        coroutine.Cancel();
+      }
+      Require(task_control_observed && coroutine.HasFinished(), "destructors run with task floating-point control");
+      Require(std::fegetround() == FE_UPWARD && (_mm_getcsr() & _MM_ROUND_MASK) == _MM_ROUND_UP,
+              "exception and cancellation restore caller floating-point control");
+    }
+  });
+}
+
 }  // namespace
 
 extern "C" void* __wrap_mmap(void* address, std::size_t length, int protection,
                               int flags, int fd, off_t offset) {
+  if (mapping_tracker.enabled && mapping_tracker.fail_next_mmap) {
+    mapping_tracker.fail_next_mmap = false;
+    errno = ENOMEM;
+    return MAP_FAILED;
+  }
   void* result = __real_mmap(address, length, protection, flags, fd, offset);
   if (!mapping_tracker.enabled || result == MAP_FAILED) {
     return result;
@@ -1186,6 +1307,15 @@ extern "C" int __wrap_munmap(void* address, std::size_t length) {
   }
   mapping_tracker.invalid_release = true;
   return result;
+}
+
+extern "C" int __wrap_mprotect(void* address, std::size_t length, int protection) {
+  if (mapping_tracker.enabled && mapping_tracker.fail_next_mprotect) {
+    mapping_tracker.fail_next_mprotect = false;
+    errno = EACCES;
+    return -1;
+  }
+  return __real_mprotect(address, length, protection);
 }
 
 int main() {
@@ -1229,6 +1359,12 @@ int main() {
       {"cancel ready thread affinity", CancelReadyThreadAffinity},
       {"cancel suspended thread affinity", CancelSuspendedThreadAffinity},
       {"suspended destruction rejected", SuspendedDestructionRejected},
+      {"coroutine must not be copied", CoroutineMustNotBeCopied},
+      {"stack allocation failure", StackAllocationFailure},
+      {"guard protection failure", GuardProtectionFailure},
+      {"stack guard size overflow", StackGuardSizeOverflow},
+      {"stack stored size overflow", StackStoredSizeOverflow},
+      {"floating-point control on unwind", FloatingPointControlOnUnwind},
   };
   std::size_t passed = 0;
   for (const Test& test : tests) {
