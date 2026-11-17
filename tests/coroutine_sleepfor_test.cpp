@@ -674,6 +674,42 @@ void CompletedTaskUnbound() {
   });
 }
 
+void FailedTaskUnbound() {
+  RunIsolated([] {
+    for (int mode = 0; mode < 3; ++mode) {
+      Coroutine coroutine([mode] {
+        if (mode == 1) {
+          Coroutine::Yield();
+        } else if (mode == 2) {
+          Coroutine::SleepFor(Milliseconds(1));
+          throw 73;
+        }
+        throw std::runtime_error("failed task detach");
+      });
+      {
+        Scheduler scheduler;
+        scheduler.Add(coroutine);
+        bool caught = false;
+        try {
+          scheduler.Run();
+        } catch (const std::runtime_error& error) {
+          caught = mode != 2 && std::string(error.what()) == "failed task detach";
+        } catch (int value) {
+          caught = mode == 2 && value == 73;
+        }
+        Require(caught, "detaching a failed task preserves exception type and payload");
+        Require(coroutine.HasFinished() && coroutine.scheduler_ == nullptr,
+                "failed task must detach before Run rethrows to its caller");
+        Require(!scheduler.IsRunning() && Coroutine::Current() == nullptr,
+                "failed task detach restores scheduler and caller context");
+        scheduler.Run();
+      }
+      Require(coroutine.scheduler_ == nullptr,
+              "failed task must not retain a destroyed scheduler pointer");
+    }
+  });
+}
+
 void CancelReadyPreservesPeerOrder() {
   RunIsolated([] {
     Scheduler scheduler;
@@ -777,6 +813,7 @@ int main() {
       {"finished task Add rejected", FinishedTaskAddRejected},
       {"scheduler destruction unbinds ready task", SchedulerDestructionUnbindsReadyTask},
       {"completed task unbound", CompletedTaskUnbound},
+      {"failed task unbound", FailedTaskUnbound},
       {"cancel ready preserves peer order", CancelReadyPreservesPeerOrder},
       {"scheduler Cancel rejects wrong owner", SchedulerCancelRejectsWrongOwner},
       {"timer progress with ready peers", TimerProgressWithReadyPeers},

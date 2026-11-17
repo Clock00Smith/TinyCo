@@ -10,6 +10,13 @@ Scheduler::~Scheduler() {
     for (auto& coroutine : coroutines_) {
       coroutine->Detach();
     }
+    while (!timers_.empty())
+    {
+        auto top = timers_.top();
+        timers_.pop();
+        top.coroutine->Detach();
+    }
+    
 }
 
 void Scheduler::Run() {
@@ -26,7 +33,15 @@ void Scheduler::Run() {
         auto coroutine = coroutines_.front();
         coroutines_.pop_front();
         if (coroutine->GetState() == Coroutine::State::Ready || coroutine->GetState() == Coroutine::State::Suspended) {
-          coroutine->Resume();
+          try {
+            coroutine->Resume();
+          } catch (...) {
+            if (coroutine->GetState() == Coroutine::State::Finished) {
+              coroutine->Detach();
+            }
+            throw;
+          }
+          
           if (coroutine->GetState() == Coroutine::State::Finished) {
             coroutine->Detach();
           }
@@ -50,7 +65,9 @@ void Scheduler::Run() {
             timer.coroutine->SetState(Coroutine::State::Suspended);
             coroutines_.push_back(timer.coroutine);
           } else {
+            if (coroutines_.empty()){
             usleep(1000);
+            }
           }
         }
       }
