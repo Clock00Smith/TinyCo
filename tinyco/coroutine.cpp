@@ -248,4 +248,8 @@ void Coroutine::SleepFor(std::chrono::milliseconds duration) {
   Yield();
 }
 
+  Coroutine* Coroutine::Create(std::function<void()> entry, size_t stack_size ) {
+    return new Coroutine(std::move(entry), stack_size);
+  }
+
 }  // namespace tinyco

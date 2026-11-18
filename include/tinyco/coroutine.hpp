@@ -22,6 +22,8 @@ class Coroutine {
   ~Coroutine();
   Coroutine(const Coroutine& other) = delete;
   Coroutine& operator=(const Coroutine& other) = delete;
+
+  static Coroutine* Create(std::function<void()> entry, size_t stack_size = 65536);
   void Resume();
   void Cancel();
   static void Yield();

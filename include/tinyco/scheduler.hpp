@@ -18,6 +18,7 @@ class Scheduler {
   ~Scheduler();
 
   void Run();
+  void RunOnce();
   void Add(Coroutine& coroutine);
   void Cancel(Coroutine& coroutine);
 

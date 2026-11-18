@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(myco VERSION 0.1.0 LANGUAGES CXX)
 
-set(CMAKE_CXX_STANDARD 11)
+set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -38,7 +38,15 @@ add_executable(coroutine_demo examples/basic.cpp)
 target_link_libraries(coroutine_demo PRIVATE tinyco)
 target_compile_options(coroutine_demo PRIVATE -Wall -Wextra -Wpedantic)
 
-add_executable(tcpserver examples/tcpserver.cpp)
+set(MYCO_TCP_SOURCES
+  tinyserver/tcp_driver.cpp
+  tinyserver/tcp_connection.cpp
+  tinyserver/tcp_listener.cpp
+  tinyserver/mydriver.cpp
+  tinyco/poller.cpp
+)
+
+add_executable(tcpserver examples/tcpserver.cpp ${MYCO_TCP_SOURCES})
 target_link_libraries(tcpserver PRIVATE tinyco)
 target_compile_options(tcpserver PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -63,4 +71,12 @@ if(BUILD_TESTING)
   target_compile_options(coroutine_sleepfor_test PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME coroutine_sleepfor_test COMMAND coroutine_sleepfor_test)
   set_tests_properties(coroutine_sleepfor_test PROPERTIES TIMEOUT 15)
+
+  add_executable(tcpserver_test tests/tcpserver_test.cpp ${MYCO_TCP_SOURCES})
+  target_link_libraries(tcpserver_test PRIVATE tinyco)
+  target_include_directories(tcpserver_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+  target_compile_options(tcpserver_test PRIVATE -Wall -Wextra -Wpedantic)
+  target_link_options(tcpserver_test PRIVATE -Wl,--wrap=listen)
+  add_test(NAME tcpserver_test COMMAND tcpserver_test)
+  set_tests_properties(tcpserver_test PROPERTIES TIMEOUT 45)
 endif()
