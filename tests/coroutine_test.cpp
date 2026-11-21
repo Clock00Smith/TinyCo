@@ -259,40 +259,26 @@ void Exceptions() {
     throw std::runtime_error("task failure");
   });
   coroutine.Resume();
-  bool caught = false;
-  try {
-    coroutine.Resume();
-  } catch (const std::runtime_error& error) {
-    caught = std::string(error.what()) == "task failure";
-  }
-  Require(caught, "exception transfer to caller");
+  // 异常不再穿出 Resume：失败被记进 result（<0 表示未捕获异常）。
+  coroutine.Resume();
+  Require(coroutine.Result() < 0, "failure is reported through the result code");
   Require(live == 0 && coroutine.HasFinished(), "exception stack unwinding");
-  Require(Coroutine::Current() == nullptr, "current restored before rethrow");
+  Require(Coroutine::Current() == nullptr, "current restored after failure");
   ExpectThrow<std::logic_error>([&] { coroutine.Resume(); });
 }
 
 void ImmediateException() {
-  struct TaskError : std::runtime_error {
-    explicit TaskError(int code) : std::runtime_error("immediate failure"), code(code) {}
-    int code;
-  };
-
   int live = 0;
   int executions = 0;
   Coroutine coroutine([&] {
     Lifetime lifetime(live);
     ++executions;
-    throw TaskError(73);
+    throw std::runtime_error("immediate failure");
   });
 
-  bool caught = false;
-  try {
-    coroutine.Resume();
-  } catch (const TaskError& error) {
-    caught = error.code == 73 && std::string(error.what()) == "immediate failure";
-    Require(Coroutine::Current() == nullptr, "current restored inside caller catch");
-  }
-  Require(caught, "first resume preserves exception type and payload");
+  coroutine.Resume();
+  Require(coroutine.Result() < 0, "first resume reports the failure through the result code");
+  Require(Coroutine::Current() == nullptr, "current restored after immediate failure");
   Require(live == 0 && executions == 1, "first resume unwinds local objects");
   Require(coroutine.HasFinished(), "immediate exception finishes coroutine");
   ExpectThrow<std::logic_error>([&] { coroutine.Resume(); });
@@ -301,13 +287,9 @@ void ImmediateException() {
 
 void NonStandardExceptions() {
   Coroutine integer_task([] { throw 42; });
-  bool caught_integer = false;
-  try {
-    integer_task.Resume();
-  } catch (int value) {
-    caught_integer = value == 42;
-  }
-  Require(caught_integer && integer_task.HasFinished(), "integer exception transfer");
+  integer_task.Resume();
+  Require(integer_task.Result() < 0 && integer_task.HasFinished(),
+          "non-std exception type is reported through the result code");
 
   struct Payload {
     int code;
@@ -318,13 +300,9 @@ void NonStandardExceptions() {
     throw Payload{17, "payload failure"};
   });
   payload_task.Resume();
-  bool caught_payload = false;
-  try {
-    payload_task.Resume();
-  } catch (const Payload& error) {
-    caught_payload = error.code == 17 && error.message == "payload failure";
-  }
-  Require(caught_payload && payload_task.HasFinished(), "non-standard payload transfer");
+  payload_task.Resume();
+  Require(payload_task.Result() < 0 && payload_task.HasFinished(),
+          "non-standard payload is reported through the result code");
   Require(Coroutine::Current() == nullptr, "current after non-standard exceptions");
 }
 
@@ -350,7 +328,8 @@ void ExceptionUnwindOrder() {
   Coroutine coroutine([&] { ThrowFromRecursiveFrames(4, live, destruction_order); });
   coroutine.Resume();
   Require(live == 5 && destruction_order.empty(), "recursive frames live while suspended");
-  ExpectThrow<std::runtime_error>([&] { coroutine.Resume(); });
+  coroutine.Resume();
+  Require(coroutine.Result() < 0, "recursive failure is reported through the result code");
   Require(live == 0, "all recursive frames unwind on exception");
   Require(destruction_order == std::vector<int>({0, 1, 2, 3, 4}), "inner frames destroyed first");
   Require(coroutine.HasFinished(), "recursive exception finishes coroutine");
@@ -372,13 +351,10 @@ void NestedExceptionCaught() {
     child.Resume();
     Require(Coroutine::Current() == parent_pointer, "parent restored after child yield");
     Coroutine::Yield();
-    try {
-      child.Resume();
-    } catch (const std::runtime_error& error) {
-      caught = std::string(error.what()) == "child failure";
-      Require(Coroutine::Current() == parent_pointer, "parent restored before child rethrow");
-    }
-    Require(caught && child.HasFinished(), "parent catches child failure");
+    child.Resume();
+    caught = child.Result() < 0;
+    Require(Coroutine::Current() == parent_pointer, "parent restored after child failure");
+    Require(caught && child.HasFinished(), "parent observes child failure through its result");
     Require(child_live == 0 && parent_live == 1, "only child objects unwind");
     Coroutine::Yield();
     continued = true;
@@ -395,27 +371,24 @@ void NestedExceptionCaught() {
   Require(parent_live == 0 && child_live == 0, "nested completion cleans up objects");
 }
 
-void NestedExceptionPropagation() {
+void NestedFailureStaysLocal() {
   int parent_live = 0;
   int child_live = 0;
   Coroutine parent([&] {
     Lifetime parent_lifetime(parent_live);
     Coroutine child([&] {
       Lifetime child_lifetime(child_live);
-      throw std::runtime_error("propagated child failure");
+      throw std::runtime_error("child failure");
     });
     child.Resume();
+    // 子协程的失败不再沿调用栈往上传播，只能在它的 result 里看到。
+    Require(child.Result() < 0, "child failure is visible through the child result");
   });
 
-  bool caught = false;
-  try {
-    parent.Resume();
-  } catch (const std::runtime_error& error) {
-    caught = std::string(error.what()) == "propagated child failure";
-    Require(Coroutine::Current() == nullptr, "main restored after nested rethrow");
-  }
-  Require(caught && parent.HasFinished(), "uncaught child failure propagates through parent");
-  Require(parent_live == 0 && child_live == 0, "nested propagation unwinds both stacks");
+  parent.Resume();
+  Require(parent.HasFinished(), "parent finishes normally after a child failure");
+  Require(parent.Result() == 0, "child failure must not become the parent's failure");
+  Require(parent_live == 0 && child_live == 0, "both stacks unwind");
 }
 
 void ExceptionIsolation() {
@@ -434,7 +407,8 @@ void ExceptionIsolation() {
 
   failing.Resume();
   healthy.Resume();
-  ExpectThrow<std::runtime_error>([&] { failing.Resume(); });
+  failing.Resume();
+  Require(failing.Result() < 0, "failed task reports the failure through its result");
   Require(Coroutine::Current() == nullptr, "failed task restores caller context");
   Require(healthy.GetState() == Coroutine::State::Suspended, "failure leaves peer suspended");
   healthy.Resume();
@@ -589,7 +563,8 @@ void CompletionAndCaptureLifetime() {
       throw std::runtime_error("captured failure");
     });
     resource.reset();
-    ExpectThrow<std::runtime_error>([&] { coroutine.Resume(); });
+    coroutine.Resume();
+    Require(coroutine.Result() < 0, "failure is reported through the result code");
     Require(live == 0 && weak.expired(), "failure releases capture before coroutine destruction");
   }
   Require(Coroutine::Current() == nullptr, "main current after capture lifetime cases");
@@ -828,7 +803,8 @@ void StackMappingsReclaimed() {
     RequireNoStackMappings();
     {
       Coroutine failed([] { throw std::runtime_error("mapping test failure"); });
-      ExpectThrow<std::runtime_error>([&] { failed.Resume(); });
+      failed.Resume();
+      Require(failed.Result() < 0, "failure is reported through the result code");
     }
     RequireNoStackMappings();
     {
@@ -867,7 +843,8 @@ void HeapResourcesReclaimed() {
           coroutine.Resume();
           Require(live == 2 && !local_weak.expired(), "suspended task retains local and captured resources");
           if (mode == 2) {
-            ExpectThrow<std::runtime_error>([&] { coroutine.Resume(); });
+            coroutine.Resume();
+            Require(coroutine.Result() < 0, "failure is reported through the result code");
           } else if (mode == 3) {
             coroutine.Cancel();
           } else {
@@ -902,37 +879,6 @@ void SuspendedCaptureReclaimed() {
       Require(live == 0 && weak.expired(), "cancellation releases entry capture before destruction");
     }
     Require(live == 0 && weak.expired(), "cancelled destruction does not retain entry capture");
-    RequireNoStackMappings();
-  }
-}
-
-void ExceptionPayloadReclaimed() {
-  struct PayloadError : std::runtime_error {
-    explicit PayloadError(std::shared_ptr<HeapResource> resource)
-        : std::runtime_error("owned exception payload"), resource(std::move(resource)) {}
-    std::shared_ptr<HeapResource> resource;
-  };
-
-  MappingTrackingScope tracking;
-  int live = 0;
-  for (int round = 0; round < 64; ++round) {
-    std::weak_ptr<HeapResource> weak;
-    {
-      Coroutine coroutine([&] {
-        auto resource = std::make_shared<HeapResource>(live);
-        weak = resource;
-        throw PayloadError(resource);
-      });
-      bool caught = false;
-      try {
-        coroutine.Resume();
-      } catch (const PayloadError& error) {
-        caught = error.resource->payload.size() == 32 * 1024;
-      }
-      Require(caught && coroutine.HasFinished(), "owned exception payload transferred");
-      Require(live == 1 && !weak.expired(), "stored exception_ptr retains its payload");
-    }
-    Require(live == 0 && weak.expired(), "coroutine destruction releases exception_ptr payload");
     RequireNoStackMappings();
   }
 }
@@ -997,7 +943,8 @@ void CancelFinished() {
     ExpectThrow<std::logic_error>([&] { completed.Resume(); });
 
     Coroutine failed([] { throw std::runtime_error("finished task failure"); });
-    ExpectThrow<std::runtime_error>([&] { failed.Resume(); });
+    failed.Resume();
+    Require(failed.Result() < 0, "failure is reported through the result code");
     failed.Cancel();
     failed.Cancel();
     Require(failed.HasFinished(), "cancelling a failed task must not replay its exception");
@@ -1252,7 +1199,8 @@ void FloatingPointControlOnUnwind() {
         Coroutine::Yield();
       });
       if (mode == 0) {
-        ExpectThrow<std::runtime_error>([&] { coroutine.Resume(); });
+        coroutine.Resume();
+        Require(coroutine.Result() < 0, "failure is reported through the result code");
       } else {
         coroutine.Resume();
         Require(std::fesetround(FE_UPWARD) == 0, "set caller rounding before cancellation");
@@ -1327,12 +1275,12 @@ int main() {
       {"interleaving", Interleaving},
       {"stack locals and RAII", StackLocals},
       {"nested resume", NestedResume},
-      {"exception transfer", Exceptions},
+      {"exception reported as result", Exceptions},
       {"immediate exception", ImmediateException},
       {"non-standard exceptions", NonStandardExceptions},
       {"exception unwind order", ExceptionUnwindOrder},
       {"nested exception caught", NestedExceptionCaught},
-      {"nested exception propagation", NestedExceptionPropagation},
+      {"nested failure stays local", NestedFailureStaysLocal},
       {"exception isolation", ExceptionIsolation},
       {"invalid operations", InvalidOperations},
       {"thread affinity", ThreadAffinity},
@@ -1349,7 +1297,6 @@ int main() {
       {"stack mappings reclaimed", StackMappingsReclaimed},
       {"heap resources reclaimed", HeapResourcesReclaimed},
       {"suspended capture reclaimed", SuspendedCaptureReclaimed},
-      {"exception payload reclaimed", ExceptionPayloadReclaimed},
       {"suspended stack resource reclaimed", SuspendedStackResourceReclaimed},
       {"cancel ready", CancelReady},
       {"cancel finished", CancelFinished},

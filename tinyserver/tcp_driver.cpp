@@ -8,15 +8,13 @@
 #include "tinyserver/tcp_listener.hpp"
 
 namespace tinyserver {
-TcpDriver::TcpDriver(const std::string &ip, uint16_t port) : ip_(ip), port_(port) {
+TcpDriver::TcpDriver(const std::string &ip, uint16_t port, tinyco::Scheduler &sch)
+    : ip_(ip), port_(port), scheduler_(sch) {
   poller_ = std::make_unique<tinyco::Poller>();
   listener_ = std::make_unique<TcpListener>();
-  scheduler_ = std::make_unique<tinyco::Scheduler>();
   buff_ = new char[1024];
 }
-TcpDriver::~TcpDriver() {
-  delete[] buff_;
-}
+TcpDriver::~TcpDriver() { delete[] buff_; }
 char *TcpDriver::GetBuff() { return buff_; }
 // int32_t TcpDriver::Send(const char *data, int len) { return 0; }
 // int32_t TcpDriver::Recv(char *data, int len) { return 0; }
@@ -66,22 +64,35 @@ int32_t TcpDriver::Update() {
         continue;
       }
       auto conn = it->second;
+      // 可写就先试着把wbuff的写出去
+      if(events[i].events & EPOLLOUT) {
+        int32_t remain = conn->TrySendAll();
+        if (remain == 0) {
+          poller_->Mod(conn_id, EPOLLIN);
+        }
+      }
+      // 然后看可读的
       if (events[i].events & EPOLLIN) {
         int32_t len = conn->Recv();
         if (len < 0) {
-          std::cerr << "bad recv" << std::endl;
+          if (conn->ErrNo()) {
+            poller_->Del(conn_id);
+            conn->Close();
+            connections_.erase(conn_id);
+            std::cerr << "bad recv" << std::endl;
+          } else {
+          }
           continue;
         } else if (len == 0) {
+          poller_->Del(conn_id);
           conn->Close();
           connections_.erase(conn_id);
-          poller_->Del(conn_id);
           continue;
         }
       }
+      // 好像还得看err?
     }
   }
-  scheduler_->RunOnce();
-
-  return 0;
+  return n;
 }
 }  // namespace tinyserver

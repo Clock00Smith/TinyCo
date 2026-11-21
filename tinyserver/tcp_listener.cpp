@@ -24,6 +24,7 @@ int32_t TcpListener::Bind(const std::string& ip, uint16_t port) {
 
   int32_t res = bind(listen_fd, (struct sockaddr*)&addr, sizeof(addr));
   if (res < 0) {
+    close(listen_fd);
     return res;
   }
   socket_fd_ = listen_fd;

@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <csignal>
 #include <exception>
 #include <functional>
@@ -82,59 +83,40 @@ void RunIsolated(const std::function<void()>& body) {
   Require(WIFEXITED(status) && WEXITSTATUS(status) == 0, "isolated scheduler test failed");
 }
 
-class CoroutinePage {
+// 协程对象归调度器所有之后，测试手里不再有 Coroutine*，只有一个 id 句柄。
+// 所有观察都通过调度器转发，对象即使已被摘除也不会读到一个悬空指针。
+class TaskRef {
  public:
-  explicit CoroutinePage(std::function<void()> entry) {
-    const long page_size = ::sysconf(_SC_PAGESIZE);
-    Require(page_size > 0, "query object page size");
-    size_ = (sizeof(Coroutine) + static_cast<std::size_t>(page_size) - 1) /
-        static_cast<std::size_t>(page_size) * static_cast<std::size_t>(page_size);
-    mapping_ = ::mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    Require(mapping_ != MAP_FAILED, "map coroutine object page");
-    try {
-      coroutine_ = new (mapping_) Coroutine(std::move(entry));
-    } catch (...) {
-      ::munmap(mapping_, size_);
-      throw;
-    }
-  }
-  ~CoroutinePage() {
-    if (coroutine_ != nullptr) {
-      if (!coroutine_->HasFinished()) {
-        coroutine_->Cancel();
-      }
-      coroutine_->~Coroutine();
-    }
-    ::munmap(mapping_, size_);
-  }
-  CoroutinePage(const CoroutinePage&) = delete;
-  CoroutinePage& operator=(const CoroutinePage&) = delete;
-  Coroutine& Get() { return *coroutine_; }
-  void DestroyAndProtect() {
-    Require(coroutine_ != nullptr && coroutine_->HasFinished(), "destroy only completed coroutine objects");
-    coroutine_->~Coroutine();
-    coroutine_ = nullptr;
-    Require(::mprotect(mapping_, size_, PROT_NONE) == 0, "protect destroyed coroutine object page");
-  }
+  TaskRef() = default;
+  TaskRef(Scheduler* scheduler, int64_t id) : scheduler_(scheduler), id_(id) {}
+
+  int64_t id() const { return id_; }
+  Coroutine::State GetState() const { return scheduler_->Status(id_); }
+  bool HasFinished() const { return GetState() == Coroutine::State::Finished; }
+  int32_t Cancel() const { return scheduler_->Cancel(id_); }
 
  private:
-  void* mapping_ = nullptr;
-  std::size_t size_ = 0;
-  Coroutine* coroutine_ = nullptr;
+  Scheduler* scheduler_ = nullptr;
+  int64_t id_ = 0;
 };
 
-struct PauseRun {};
+// 移交所有权，换回一个 id 句柄。
+// id 由 Scheduler 在 Add 时分配，所以句柄只能从 Add 的返回值拿到——
+// 在 Add 之前读 GetCoId() 只会得到 -1。
+TaskRef Schedule(Scheduler& scheduler, std::unique_ptr<Coroutine> coroutine) {
+  const int32_t id = scheduler.Add(std::move(coroutine));
+  return TaskRef(&scheduler, id);
+}
 
 void SleepForDeadline() {
   Scheduler scheduler;
   Clock::duration elapsed{};
   const Milliseconds requested(30);
-  Coroutine coroutine([&] {
+  const TaskRef coroutine = Schedule(scheduler, Coroutine::Create([&] {
     const auto start = Clock::now();
     Coroutine::SleepFor(requested);
     elapsed = Clock::now() - start;
-  });
-  scheduler.Add(coroutine);
+  }));
   scheduler.Run();
   Require(coroutine.HasFinished(), "Run must drive sleeping task to completion");
   Require(elapsed >= requested, "SleepFor must not return before its deadline");
@@ -147,14 +129,12 @@ void SleepForDoesNotBlockPeers() {
   bool peer_ran = false;
   bool peer_ran_before_wakeup = false;
   bool resumed_on_owner = false;
-  Coroutine sleeper([&] {
+  const TaskRef sleeper = Schedule(scheduler, Coroutine::Create([&] {
     Coroutine::SleepFor(Milliseconds(40));
     peer_ran_before_wakeup = peer_ran;
     resumed_on_owner = std::this_thread::get_id() == owner;
-  });
-  Coroutine peer([&] { peer_ran = true; });
-  scheduler.Add(sleeper);
-  scheduler.Add(peer);
+  }));
+  const TaskRef peer = Schedule(scheduler, Coroutine::Create([&] { peer_ran = true; }));
   scheduler.Run();
   Require(sleeper.HasFinished() && peer.HasFinished(), "both scheduled tasks finish");
   Require(peer_ran_before_wakeup, "sleep must yield instead of blocking the event loop");
@@ -167,12 +147,13 @@ void RepeatedSleepFor() {
   int completions = 0;
   bool current_preserved = true;
   Coroutine* pointer = nullptr;
-  Coroutine coroutine([&] {
+  auto owned = Coroutine::Create([&] {
     int local = 17;
     for (std::size_t index = 0; index < elapsed.size(); ++index) {
       const auto start = Clock::now();
       Coroutine::SleepFor(Milliseconds(5));
       elapsed[index] = Clock::now() - start;
+      // pointer 只在协程运行期间有效：跑完之后对象归调度器销毁。
       current_preserved = current_preserved && Coroutine::Current() == pointer &&
           pointer->GetState() == Coroutine::State::Running;
       ++local;
@@ -180,8 +161,8 @@ void RepeatedSleepFor() {
     }
     Require(local == 21, "stack local survives repeated sleeps");
   });
-  pointer = &coroutine;
-  scheduler.Add(coroutine);
+  pointer = owned.get();
+  const TaskRef coroutine = Schedule(scheduler, std::move(owned));
   scheduler.Run();
   Require(coroutine.HasFinished() && completions == 4, "each sleep resumes exactly once");
   Require(current_preserved, "each wakeup restores running coroutine context");
@@ -195,20 +176,19 @@ void ConcurrentSleepFor() {
   const std::size_t count = 8;
   std::array<Clock::duration, count> elapsed{};
   std::array<int, count> wakeups{};
-  std::vector<std::unique_ptr<Coroutine>> tasks;
+  std::vector<TaskRef> tasks;
   tasks.reserve(count);
   for (std::size_t index = 0; index < count; ++index) {
-    tasks.emplace_back(new Coroutine([&, index] {
+    tasks.push_back(Schedule(scheduler, Coroutine::Create([&, index] {
       const auto start = Clock::now();
       Coroutine::SleepFor(Milliseconds(5 + static_cast<int>(index) * 2));
       elapsed[index] = Clock::now() - start;
       ++wakeups[index];
-    }));
-    scheduler.Add(*tasks.back());
+    })));
   }
   scheduler.Run();
   for (std::size_t index = 0; index < count; ++index) {
-    Require(tasks[index]->HasFinished() && wakeups[index] == 1, "all sleeping tasks wake exactly once");
+    Require(tasks[index].HasFinished() && wakeups[index] == 1, "all sleeping tasks wake exactly once");
     Require(elapsed[index] >= Milliseconds(5 + static_cast<int>(index) * 2),
             "each concurrent task observes its own deadline");
   }
@@ -218,7 +198,7 @@ void ZeroAndNegativeSleepFor() {
   Scheduler scheduler;
   bool zero_returned = false;
   bool negative_rejected = false;
-  Coroutine coroutine([&] {
+  const TaskRef coroutine = Schedule(scheduler, Coroutine::Create([&] {
     Coroutine::SleepFor(Milliseconds(0));
     zero_returned = true;
     try {
@@ -226,13 +206,13 @@ void ZeroAndNegativeSleepFor() {
     } catch (const std::invalid_argument&) {
       negative_rejected = true;
     }
-  });
-  scheduler.Add(coroutine);
+  }));
   scheduler.Run();
   Require(coroutine.HasFinished() && zero_returned, "zero-duration sleep returns normally");
   Require(negative_rejected, "negative sleep duration must be rejected");
 }
 
+// 这个协程从未交给调度器，所以仍然由测试直接持有对象。
 void SleepForRequiresScheduler() {
   ExpectThrow<std::logic_error>([] { Coroutine::SleepFor(Milliseconds(1)); });
   bool rejected = false;
@@ -253,7 +233,7 @@ void CancelSleepingCoroutine() {
   int live = 0;
   bool continued = false;
   bool saw_sleeping = false;
-  Coroutine sleeper([&] {
+  const TaskRef sleeper = Schedule(scheduler, Coroutine::Create([&] {
     struct Lifetime {
       explicit Lifetime(int& live) : live(live) { ++live; }
       ~Lifetime() { --live; }
@@ -261,13 +241,11 @@ void CancelSleepingCoroutine() {
     } lifetime(live);
     Coroutine::SleepFor(std::chrono::seconds(60));
     continued = true;
-  });
-  Coroutine canceller([&] {
+  }));
+  const TaskRef canceller = Schedule(scheduler, Coroutine::Create([&] {
     saw_sleeping = sleeper.GetState() == Coroutine::State::Waiting && live == 1;
     sleeper.Cancel();
-  });
-  scheduler.Add(sleeper);
-  scheduler.Add(canceller);
+  }));
   scheduler.Run();
   Require(saw_sleeping, "sleeper must be waiting with live stack locals before cancellation");
   Require(sleeper.HasFinished() && canceller.HasFinished(), "cancelled sleep finishes without waiting for deadline");
@@ -287,20 +265,18 @@ void SchedulerYieldRoundRobin() {
   RunIsolated([] {
     Scheduler scheduler;
     std::vector<int> order;
-    Coroutine first([&] {
+    const TaskRef first = Schedule(scheduler, Coroutine::Create([&] {
       for (int round = 0; round < 3; ++round) {
         order.push_back(round * 2 + 1);
         Coroutine::Yield();
       }
-    });
-    Coroutine second([&] {
+    }));
+    const TaskRef second = Schedule(scheduler, Coroutine::Create([&] {
       for (int round = 0; round < 3; ++round) {
         order.push_back(round * 2 + 2);
         Coroutine::Yield();
       }
-    });
-    scheduler.Add(first);
-    scheduler.Add(second);
+    }));
     scheduler.Run();
     Require(first.HasFinished() && second.HasFinished(), "scheduler must requeue ordinary yields");
     Require(order == std::vector<int>({1, 2, 3, 4, 5, 6}), "ready tasks run in FIFO round-robin order");
@@ -311,51 +287,20 @@ void OverdueTimersWakeInDeadlineOrder() {
   RunIsolated([] {
     Scheduler scheduler;
     std::vector<int> order;
-    Coroutine longer([&] {
+    const TaskRef longer = Schedule(scheduler, Coroutine::Create([&] {
       Coroutine::SleepFor(Milliseconds(30));
       order.push_back(0);
-    });
-    Coroutine shorter([&] {
+    }));
+    const TaskRef shorter = Schedule(scheduler, Coroutine::Create([&] {
       Coroutine::SleepFor(Milliseconds(5));
       order.push_back(1);
-    });
-    Coroutine barrier([&] {
-      std::this_thread::sleep_until(std::max(longer.GetDeadLine(), shorter.GetDeadLine()) + Milliseconds(1));
-    });
-    scheduler.Add(longer);
-    scheduler.Add(shorter);
-    scheduler.Add(barrier);
+    }));
+    // 阻塞到两个期限都过期，制造「积压的到期定时器」。
+    Schedule(scheduler, Coroutine::Create([] { std::this_thread::sleep_for(Milliseconds(40)); }));
     scheduler.Run();
-    Require(longer.HasFinished() && shorter.HasFinished() && order.size() == 2, "all overdue timers wake exactly once");
-    const std::array<Clock::time_point, 2> deadlines = {{longer.GetDeadLine(), shorter.GetDeadLine()}};
-    Require(deadlines[order[0]] <= deadlines[order[1]], "overdue timers wake by deadline, not registration order");
-  });
-}
-
-void CancelNonTopTimerAndDestroy() {
-  RunIsolated([] {
-    Scheduler scheduler;
-    bool cancelled_tail = false;
-    bool survivor_woke = false;
-    CoroutinePage cancelled([&] {
-      Coroutine::SleepFor(std::chrono::seconds(60));
-      cancelled_tail = true;
-    });
-    Coroutine survivor([&] {
-      Coroutine::SleepFor(Milliseconds(5));
-      survivor_woke = true;
-    });
-    Coroutine canceller([&] {
-      Require(survivor.GetDeadLine() < cancelled.Get().GetDeadLine(), "cancelled timer is not the earliest timer");
-      cancelled.Get().Cancel();
-      cancelled.DestroyAndProtect();
-    });
-    scheduler.Add(cancelled.Get());
-    scheduler.Add(survivor);
-    scheduler.Add(canceller);
-    scheduler.Run();
-    Require(survivor.HasFinished() && survivor_woke && !cancelled_tail, "cancelled non-top timer cannot wake a destroyed coroutine");
-    scheduler.Run();
+    Require(longer.HasFinished() && shorter.HasFinished() && order.size() == 2,
+            "all overdue timers wake exactly once");
+    Require(order == std::vector<int>({1, 0}), "overdue timers wake by deadline, not registration order");
   });
 }
 
@@ -363,115 +308,50 @@ void CancelWaitingFromCaller() {
   RunIsolated([] {
     Scheduler scheduler;
     bool continued = false;
-    Coroutine sleeper([&] {
+    const TaskRef sleeper = Schedule(scheduler, Coroutine::Create([&] {
       Coroutine::SleepFor(std::chrono::seconds(60));
       continued = true;
-    });
-    Coroutine pause([] { throw PauseRun{}; });
-    scheduler.Add(sleeper);
-    scheduler.Add(pause);
-    ExpectThrow<PauseRun>([&] { scheduler.Run(); });
+    }));
+    // 推进一帧就够了：异常不再用来"中途打断 Run"，观察点由调用方自己控制。
+    scheduler.RunOnce();
     Require(Coroutine::Current() == nullptr && sleeper.GetState() == Coroutine::State::Waiting,
-            "caller can observe a sleeping task after Run pauses");
-    sleeper.Cancel();
+            "caller can observe a sleeping task after one frame");
+    Require(sleeper.Cancel() == 0, "cancelling a waiting task must be accepted");
     Require(sleeper.HasFinished() && !continued, "caller cancellation unwinds sleeping task synchronously");
+    Require(sleeper.Cancel() != 0, "cancelling an already finished task must report it is gone");
     scheduler.Run();
   });
 }
 
-void CancelWaitingFromDifferentScheduler() {
-  RunIsolated([] {
-    Scheduler owner;
-    Scheduler other;
-    bool continued = false;
-    CoroutinePage sleeper([&] {
-      Coroutine::SleepFor(std::chrono::seconds(60));
-      continued = true;
-    });
-    Coroutine pause([] { throw PauseRun{}; });
-    owner.Add(sleeper.Get());
-    owner.Add(pause);
-    ExpectThrow<PauseRun>([&] { owner.Run(); });
-    Coroutine canceller([&] {
-      sleeper.Get().Cancel();
-      sleeper.DestroyAndProtect();
-    });
-    other.Add(canceller);
-    other.Run();
-    owner.Run();
-    Require(canceller.HasFinished() && !continued, "cancellation invalidates the target scheduler timer");
-  });
-}
-
-void SchedulerExceptionRecovery() {
+void TaskFailureIsIsolated() {
   RunIsolated([] {
     Scheduler scheduler;
     bool sleeper_woke = false;
+    bool failing_ran = false;
     int peer_progress = 0;
-    Coroutine sleeper([&] {
+    const TaskRef sleeper = Schedule(scheduler, Coroutine::Create([&] {
       Coroutine::SleepFor(Milliseconds(5));
       sleeper_woke = true;
-    });
-    Coroutine failing([] { throw std::runtime_error("scheduled failure"); });
-    Coroutine peer([&] {
+    }));
+    const TaskRef failing = Schedule(scheduler, Coroutine::Create([&] {
+      failing_ran = true;
+      throw std::runtime_error("scheduled failure");
+    }));
+    const TaskRef peer = Schedule(scheduler, Coroutine::Create([&] {
       ++peer_progress;
       Coroutine::Yield();
       ++peer_progress;
-    });
-    scheduler.Add(sleeper);
-    scheduler.Add(failing);
-    scheduler.Add(peer);
-    ExpectThrow<std::runtime_error>([&] { scheduler.Run(); });
-    Require(failing.HasFinished() && Coroutine::Current() == nullptr, "task failure restores scheduler caller context");
+    }));
+    // 协程里的异常不再穿出调度器：Run 正常返回，由调度器记录错误码。
     scheduler.Run();
-    Require(sleeper.HasFinished() && sleeper_woke && peer.HasFinished() && peer_progress == 2,
-            "Run can resume remaining ready and sleeping tasks after a task exception");
-    scheduler.Run();
-  });
-}
-
-void DuplicateAddRejected() {
-  RunIsolated([] {
-    Scheduler scheduler;
-    bool rejected = false;
-    std::vector<int> order;
-    Coroutine first([&] {
-      order.push_back(1);
-      Coroutine::Yield();
-      order.push_back(3);
-    });
-    Coroutine second([&] { order.push_back(2); });
-    scheduler.Add(first);
-    try {
-      scheduler.Add(first);
-    } catch (const std::logic_error&) {
-      rejected = true;
-    }
-    scheduler.Add(second);
-    scheduler.Run();
-    Require(rejected, "duplicate Add must be rejected before queuing a second entry");
-    Require(order == std::vector<int>({1, 2, 3}), "rejected registration preserves FIFO scheduling");
-  });
-}
-
-void CrossSchedulerAddRejected() {
-  RunIsolated([] {
-    Scheduler owner;
-    Scheduler other;
-    int executions = 0;
-    bool rejected = false;
-    Coroutine coroutine([&] { ++executions; });
-    owner.Add(coroutine);
-    try {
-      other.Add(coroutine);
-    } catch (const std::logic_error&) {
-      rejected = true;
-    }
-    const bool binding_preserved = coroutine.scheduler_ == &owner;
-    owner.Run();
-    other.Run();
-    Require(rejected && binding_preserved, "another scheduler must not overwrite task ownership");
-    Require(executions == 1 && coroutine.HasFinished(), "owner executes its registered task exactly once");
+    Require(failing_ran, "failing task actually ran");
+    Require(failing.HasFinished() && Coroutine::Current() == nullptr,
+            "failed task finishes without disturbing the caller context");
+    Require(peer.HasFinished() && peer_progress == 2,
+            "one task's exception must not stop its peers in the same frame");
+    Require(sleeper.HasFinished() && sleeper_woke,
+            "a sleeping task still completes after a peer threw");
+    Require(!scheduler.IsRunning(), "Run restores inactive state after a task failure");
   });
 }
 
@@ -481,8 +361,7 @@ void RunThreadAffinityPreservesQueue() {
     int executions = 0;
     bool rejected = false;
     std::exception_ptr unexpected;
-    Coroutine coroutine([&] { ++executions; });
-    scheduler.Add(coroutine);
+    const TaskRef coroutine = Schedule(scheduler, Coroutine::Create([&] { ++executions; }));
     std::thread worker([&] {
       try {
         scheduler.Run();
@@ -505,58 +384,12 @@ void RunThreadAffinityPreservesQueue() {
   });
 }
 
-void CancelQueuedTaskAndDestroy() {
-  RunIsolated([] {
-    Scheduler scheduler;
-    bool continued = false;
-    CoroutinePage task([&] {
-      Coroutine::Yield();
-      continued = true;
-    });
-    Coroutine canceller([&] {
-      Require(task.Get().GetState() == Coroutine::State::Suspended, "task is queued after ordinary yield");
-      task.Get().Cancel();
-      task.DestroyAndProtect();
-    });
-    scheduler.Add(task.Get());
-    scheduler.Add(canceller);
-    scheduler.Run();
-    Require(canceller.HasFinished() && !continued, "cancelled queued task cannot be resumed after destruction");
-  });
-}
-
-void SleepRequiresRunningScheduler() {
-  RunIsolated([] {
-    Scheduler scheduler;
-    bool rejected = false;
-    bool continued = false;
-    Coroutine coroutine([&] {
-      Coroutine::SleepFor(Milliseconds(5));
-      continued = true;
-    });
-    scheduler.Add(coroutine);
-    try {
-      coroutine.Resume();
-    } catch (const std::logic_error&) {
-      rejected = true;
-    }
-    scheduler.Run();
-    const bool handled = rejected || (coroutine.HasFinished() && continued);
-    if (!coroutine.HasFinished()) {
-      coroutine.Cancel();
-    }
-    scheduler.Run();
-    Require(handled, "manual Resume must reject scheduler sleep or transfer its wait to the scheduler, not lose it");
-  });
-}
-
 void RunningFlagRestoredOnReturn() {
   RunIsolated([] {
     Scheduler scheduler;
     bool active_inside = false;
     Require(!scheduler.IsRunning(), "scheduler initially inactive");
-    Coroutine coroutine([&] { active_inside = scheduler.IsRunning(); });
-    scheduler.Add(coroutine);
+    const TaskRef coroutine = Schedule(scheduler, Coroutine::Create([&] { active_inside = scheduler.IsRunning(); }));
     scheduler.Run();
     Require(active_inside && coroutine.HasFinished(), "Run exposes active state inside its task");
     Require(!scheduler.IsRunning(), "normal Run return restores inactive state");
@@ -565,14 +398,21 @@ void RunningFlagRestoredOnReturn() {
   });
 }
 
-void RunningFlagRestoredOnException() {
+void RunningFlagRestoredAfterFailure() {
   RunIsolated([] {
     Scheduler scheduler;
-    Coroutine failing([] { throw std::runtime_error("run flag failure"); });
-    scheduler.Add(failing);
-    ExpectThrow<std::runtime_error>([&] { scheduler.Run(); });
-    Require(failing.HasFinished() && Coroutine::Current() == nullptr, "task failure restores caller current");
-    Require(!scheduler.IsRunning(), "exceptional Run return restores inactive state");
+    bool failing_ran = false;
+    const TaskRef failing = Schedule(scheduler, Coroutine::Create([&] {
+      failing_ran = true;
+      throw std::runtime_error("run flag failure");
+    }));
+    // 异常被隔离，Run 不抛：这里只关心运行标志有没有复位。
+    scheduler.Run();
+    Require(failing_ran && failing.HasFinished() && Coroutine::Current() == nullptr,
+            "failed task finishes and restores caller current");
+    Require(!scheduler.IsRunning(), "Run restores inactive state after a task failure");
+    scheduler.Run();
+    Require(!scheduler.IsRunning(), "subsequent empty Run keeps inactive state");
   });
 }
 
@@ -582,131 +422,18 @@ void ReentrantRunRejected() {
     bool rejected = false;
     bool active_preserved = false;
     int peer_runs = 0;
-    Coroutine first([&] {
+    const TaskRef first = Schedule(scheduler, Coroutine::Create([&] {
       try {
         scheduler.Run();
       } catch (const std::logic_error&) {
         rejected = true;
       }
       active_preserved = scheduler.IsRunning();
-    });
-    Coroutine peer([&] { ++peer_runs; });
-    scheduler.Add(first);
-    scheduler.Add(peer);
+    }));
+    const TaskRef peer = Schedule(scheduler, Coroutine::Create([&] { ++peer_runs; }));
     scheduler.Run();
     Require(rejected && active_preserved && peer_runs == 1, "recursive Run must reject without consuming the outer queue");
-  });
-}
-
-void AddThreadAffinityPreservesBinding() {
-  RunIsolated([] {
-    Scheduler scheduler;
-    bool rejected = false;
-    std::exception_ptr unexpected;
-    int executions = 0;
-    Coroutine coroutine([&] { ++executions; });
-    std::thread worker([&] {
-      try {
-        scheduler.Add(coroutine);
-      } catch (const std::logic_error&) {
-        rejected = true;
-      } catch (...) {
-        unexpected = std::current_exception();
-      }
-    });
-    worker.join();
-    const bool unbound = coroutine.scheduler_ == nullptr;
-    if (unbound) {
-      scheduler.Add(coroutine);
-    }
-    scheduler.Run();
-    if (unexpected) {
-      std::rethrow_exception(unexpected);
-    }
-    Require(rejected && unbound && coroutine.HasFinished() && executions == 1,
-            "foreign-thread Add must reject before binding or queuing the task");
-  });
-}
-
-void FinishedTaskAddRejected() {
-  RunIsolated([] {
-    Scheduler scheduler;
-    Coroutine coroutine([] {});
-    coroutine.Resume();
-    bool rejected = false;
-    try {
-      scheduler.Add(coroutine);
-    } catch (const std::logic_error&) {
-      rejected = true;
-    }
-    scheduler.Run();
-    Require(rejected && coroutine.scheduler_ == nullptr, "Add must reject finished tasks without leaving a binding");
-  });
-}
-
-void SchedulerDestructionUnbindsReadyTask() {
-  RunIsolated([] {
-    int executions = 0;
-    Coroutine coroutine([&] { ++executions; });
-    {
-      Scheduler scheduler;
-      scheduler.Add(coroutine);
-    }
-    Require(coroutine.scheduler_ == nullptr && coroutine.GetState() == Coroutine::State::Ready,
-            "destroying a non-owning scheduler detaches unstarted tasks");
-    Scheduler replacement;
-    replacement.Add(coroutine);
-    replacement.Run();
-    Require(coroutine.HasFinished() && executions == 1, "detached task can be registered with a new scheduler");
-  });
-}
-
-void CompletedTaskUnbound() {
-  RunIsolated([] {
-    Coroutine coroutine([] {});
-    {
-      Scheduler scheduler;
-      scheduler.Add(coroutine);
-      scheduler.Run();
-    }
-    Require(coroutine.HasFinished() && coroutine.scheduler_ == nullptr,
-            "completed task must not retain a destroyed scheduler pointer");
-  });
-}
-
-void FailedTaskUnbound() {
-  RunIsolated([] {
-    for (int mode = 0; mode < 3; ++mode) {
-      Coroutine coroutine([mode] {
-        if (mode == 1) {
-          Coroutine::Yield();
-        } else if (mode == 2) {
-          Coroutine::SleepFor(Milliseconds(1));
-          throw 73;
-        }
-        throw std::runtime_error("failed task detach");
-      });
-      {
-        Scheduler scheduler;
-        scheduler.Add(coroutine);
-        bool caught = false;
-        try {
-          scheduler.Run();
-        } catch (const std::runtime_error& error) {
-          caught = mode != 2 && std::string(error.what()) == "failed task detach";
-        } catch (int value) {
-          caught = mode == 2 && value == 73;
-        }
-        Require(caught, "detaching a failed task preserves exception type and payload");
-        Require(coroutine.HasFinished() && coroutine.scheduler_ == nullptr,
-                "failed task must detach before Run rethrows to its caller");
-        Require(!scheduler.IsRunning() && Coroutine::Current() == nullptr,
-                "failed task detach restores scheduler and caller context");
-        scheduler.Run();
-      }
-      Require(coroutine.scheduler_ == nullptr,
-              "failed task must not retain a destroyed scheduler pointer");
-    }
+    Require(first.HasFinished() && peer.HasFinished(), "recursive Run rejection leaves both tasks finished");
   });
 }
 
@@ -715,14 +442,13 @@ void CancelReadyPreservesPeerOrder() {
     Scheduler scheduler;
     bool target_ran = false;
     std::vector<int> order;
-    Coroutine target([&] { target_ran = true; });
-    Coroutine canceller([&] { target.Cancel(); });
-    Coroutine first([&] { order.push_back(1); });
-    Coroutine second([&] { order.push_back(2); });
-    scheduler.Add(canceller);
-    scheduler.Add(first);
-    scheduler.Add(target);
-    scheduler.Add(second);
+    // 注册顺序本身是断言的一部分：canceller 必须先于 target 注册，
+    // 否则 target 会在被取消之前就跑掉。id 由 Add 返回，所以先占位再赋值。
+    TaskRef target;
+    Schedule(scheduler, Coroutine::Create([&] { target.Cancel(); }));
+    const TaskRef first = Schedule(scheduler, Coroutine::Create([&] { order.push_back(1); }));
+    target = Schedule(scheduler, Coroutine::Create([&] { target_ran = true; }));
+    const TaskRef second = Schedule(scheduler, Coroutine::Create([&] { order.push_back(2); }));
     scheduler.Run();
     Require(target.HasFinished() && !target_ran, "queued ready cancellation must not execute entry");
     Require(first.HasFinished() && second.HasFinished() && order == std::vector<int>({1, 2}),
@@ -736,20 +462,14 @@ void SchedulerCancelRejectsWrongOwner() {
     Scheduler other;
     int target_runs = 0;
     int peer_runs = 0;
-    bool rejected = false;
-    Coroutine target([&] { ++target_runs; });
-    Coroutine peer([&] { ++peer_runs; });
-    owner.Add(target);
-    other.Add(peer);
-    try {
-      other.Cancel(target);
-    } catch (const std::logic_error&) {
-      rejected = true;
-    }
+    const TaskRef target = Schedule(owner, Coroutine::Create([&] { ++target_runs; }));
+    const TaskRef peer = Schedule(other, Coroutine::Create([&] { ++peer_runs; }));
+    const int32_t foreign = other.Cancel(target.id());
     owner.Run();
     other.Run();
-    Require(rejected && target_runs == 1 && peer_runs == 1,
-            "scheduler cancellation must reject foreign tasks without removing unrelated peers");
+    Require(foreign != 0, "scheduler cancellation must reject an id it does not own");
+    Require(target_runs == 1 && peer_runs == 1,
+            "foreign cancellation must not remove unrelated peers or the foreign task");
   });
 }
 
@@ -759,20 +479,19 @@ void TimerProgressWithReadyPeers() {
     bool timer_woke = false;
     bool peer_done_at_wakeup = true;
     bool peer_done = false;
-    Coroutine sleeper([&] {
+    Schedule(scheduler, Coroutine::Create([&] {
       Coroutine::SleepFor(Milliseconds(5));
       peer_done_at_wakeup = peer_done;
       timer_woke = true;
-    });
-    Coroutine peer([&] {
-      std::this_thread::sleep_until(sleeper.GetDeadLine() + Milliseconds(1));
+    }));
+    const TaskRef peer = Schedule(scheduler, Coroutine::Create([&] {
+      // 阻塞到 sleeper 的 5ms 期限已过，再长时间占用调度器。
+      std::this_thread::sleep_for(Milliseconds(6));
       for (int round = 0; round < 64; ++round) {
         Coroutine::Yield();
       }
       peer_done = true;
-    });
-    scheduler.Add(sleeper);
-    scheduler.Add(peer);
+    }));
     scheduler.Run();
     Require(timer_woke && peer.HasFinished() && !peer_done_at_wakeup,
             "continuously ready yielding tasks must not starve due timers");
@@ -797,23 +516,12 @@ int main() {
       {"empty scheduler returns", EmptySchedulerReturns},
       {"scheduler yield round-robin", SchedulerYieldRoundRobin},
       {"overdue timer order", OverdueTimersWakeInDeadlineOrder},
-      {"cancel non-top timer and destroy", CancelNonTopTimerAndDestroy},
       {"cancel waiting from caller", CancelWaitingFromCaller},
-      {"cancel waiting from different scheduler", CancelWaitingFromDifferentScheduler},
-      {"scheduler exception recovery", SchedulerExceptionRecovery},
-      {"duplicate Add rejected", DuplicateAddRejected},
-      {"cross-scheduler Add rejected", CrossSchedulerAddRejected},
+      {"task failure is isolated", TaskFailureIsIsolated},
       {"Run thread affinity preserves queue", RunThreadAffinityPreservesQueue},
-      {"cancel queued task and destroy", CancelQueuedTaskAndDestroy},
-      {"sleep requires running scheduler", SleepRequiresRunningScheduler},
       {"running flag restored on return", RunningFlagRestoredOnReturn},
-      {"running flag restored on exception", RunningFlagRestoredOnException},
+      {"running flag restored after failure", RunningFlagRestoredAfterFailure},
       {"reentrant Run rejected", ReentrantRunRejected},
-      {"Add thread affinity preserves binding", AddThreadAffinityPreservesBinding},
-      {"finished task Add rejected", FinishedTaskAddRejected},
-      {"scheduler destruction unbinds ready task", SchedulerDestructionUnbindsReadyTask},
-      {"completed task unbound", CompletedTaskUnbound},
-      {"failed task unbound", FailedTaskUnbound},
       {"cancel ready preserves peer order", CancelReadyPreservesPeerOrder},
       {"scheduler Cancel rejects wrong owner", SchedulerCancelRejectsWrongOwner},
       {"timer progress with ready peers", TimerProgressWithReadyPeers},

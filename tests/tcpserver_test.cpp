@@ -96,7 +96,8 @@ struct TrackListeners {
 
 class InspectableDriver : public MyDriver {
  public:
-  InspectableDriver(const std::string& ip, std::uint16_t port) : MyDriver(ip, port) {}
+  InspectableDriver(const std::string& ip, std::uint16_t port, tinyco::Scheduler& scheduler)
+      : MyDriver(ip, port, scheduler) {}
   const std::string& Ip() const { return ip_; }
   std::uint16_t Port() const { return port_; }
   std::size_t ConnectionCount() const { return connections_.size(); }
@@ -104,12 +105,13 @@ class InspectableDriver : public MyDriver {
 
 class RecordingDriver : public MyDriver {
  public:
-  explicit RecordingDriver(bool& destroyed) : MyDriver("127.0.0.1", 0), destroyed_(destroyed) {}
+  explicit RecordingDriver(bool& destroyed, tinyco::Scheduler& scheduler)
+      : MyDriver("127.0.0.1", 0, scheduler), destroyed_(destroyed) {}
   ~RecordingDriver() override { destroyed_ = true; }
-  int32_t ParseHead(const char* head, int32_t head_len, int32_t data_len) override {
+  int32_t ParseHead(char* head, int32_t head_len) override {
     parsed.assign(head, head + head_len);
-    observed_data_len = data_len;
-    return 17;
+    observed_head_len = head_len;
+    return body_len_override;  // 默认 17，用例可以改成超长值测拒绝路径
   }
   int32_t OnMsg(TcpConnection* connection, char* data, int32_t len) override {
     message_connections.push_back(connection);
@@ -123,20 +125,28 @@ class RecordingDriver : public MyDriver {
     Require(connections_.size() == 1, "one accepted connection required");
     return static_cast<int>(connections_.begin()->first);
   }
-  void AddTask(tinyco::Coroutine& coroutine) { scheduler_->Add(coroutine); }
+  int64_t AddTask(std::unique_ptr<tinyco::Coroutine> coroutine) {
+    // id 在 Add 里分配，只能在移交之后拿到。
+    return scheduler_.Add(std::move(coroutine));
+  }
+  tinyco::Scheduler& Tasks() { return scheduler_; }
+  tinyco::Coroutine::State TaskState(int64_t id) const { return scheduler_.Status(id); }
+  int32_t CancelTask(int64_t id) { return scheduler_.Cancel(id); }
   std::vector<char> parsed;
   std::vector<std::vector<char>> messages;
   std::vector<TcpConnection*> message_connections;
-  int32_t observed_data_len = 0;
+  int32_t observed_head_len = 0;
+  int32_t body_len_override = 17;
 
  private:
   bool& destroyed_;
 };
 
-void ConfigurationPreserved() {
+void ConfigurationPresult() {
   const std::uint16_t ports[] = {0, 8080, 65535};
   for (const auto port : ports) {
-    InspectableDriver driver("127.0.0.1", port);
+    tinyco::Scheduler scheduler_task;
+    InspectableDriver driver("127.0.0.1", port, scheduler_task);
     Require(driver.Ip() == "127.0.0.1" && driver.Port() == port, "driver constructor preserves address and full port range");
     Require(driver.ConnectionCount() == 0, "new driver has no accepted connections");
   }
@@ -148,21 +158,23 @@ void DriverInterfacesAndDestruction() {
   Require(std::has_virtual_destructor<TcpDriver>::value, "driver base needs a virtual destructor");
   bool destroyed = false;
   {
-    std::unique_ptr<TcpDriver> driver(new RecordingDriver(destroyed));
+    tinyco::Scheduler scheduler_task;
+    std::unique_ptr<TcpDriver> driver(new RecordingDriver(destroyed, scheduler_task));
   }
   Require(destroyed, "base-owned driver must execute derived destructor");
 }
 
 void VirtualCallbackArguments() {
   bool destroyed = false;
-  RecordingDriver driver(destroyed);
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
   TcpDriver& base = driver;
   std::array<char, 5> bytes = {{'A', '\0', 'B', '\0', 'C'}};
   TcpConnection connection(&driver, -1);
-  Require(base.ParseHead(bytes.data(), 3, 19) == 17, "ParseHead dispatch preserves return value");
+  Require(base.ParseHead(bytes.data(), 3) == 17, "ParseHead dispatch preserves return value");
   Require(driver.parsed == std::vector<char>(bytes.begin(), bytes.begin() + 3) &&
-              driver.observed_data_len == 19,
-          "ParseHead dispatch preserves explicit header and data lengths");
+              driver.observed_head_len == 3,
+          "ParseHead dispatch preserves the available header length");
   Require(base.OnMsg(&connection, bytes.data(), bytes.size()) == 23,
           "OnMessage dispatch preserves return value");
   Require(driver.messages.size() == 1 && driver.messages[0] == std::vector<char>(bytes.begin(), bytes.end()) &&
@@ -183,7 +195,8 @@ void ListenerOwnershipNotCopyable() {
 }
 
 void BindRejectsInvalidAddress() {
-  MyDriver driver("not-an-ip-address", 0);
+  tinyco::Scheduler scheduler_driver;
+  MyDriver driver("not-an-ip-address", 0, scheduler_driver);
   RequireRejected([&] { return driver.Bind(); }, "Bind must reject an invalid IPv4 address");
 }
 
@@ -198,14 +211,16 @@ void BindRejectsOccupiedPort() {
   socklen_t length = sizeof(address);
   Require(::getsockname(occupied.Get(), reinterpret_cast<sockaddr*>(&address), &length) == 0,
           "query occupied port");
-  MyDriver driver("127.0.0.1", ntohs(address.sin_port));
+  tinyco::Scheduler scheduler_driver;
+  MyDriver driver("127.0.0.1", ntohs(address.sin_port), scheduler_driver);
   RequireRejected([&] { return driver.Bind(); }, "Bind must report an already occupied port");
 }
 
 void BindAndListenReleaseSocket() {
   TrackListeners tracking;
   {
-    MyDriver driver("127.0.0.1", 0);
+    tinyco::Scheduler scheduler_driver;
+    MyDriver driver("127.0.0.1", 0, scheduler_driver);
     Require(driver.Bind() >= 0, "Bind should succeed on an ephemeral loopback port");
     Require(listener_tracker.count == 0, "Bind alone must not start listening");
     Require(driver.Listen() >= 0, "Listen should start the bound socket");
@@ -296,25 +311,35 @@ void PollReadableFdAndDelete() {
 
 void ConnectionRecvReportsBytes() {
   bool destroyed = false;
-  RecordingDriver driver(destroyed);
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
   const auto pair = CreateSocketPair();
   Socket receiver(pair[0]);
   Socket sender(pair[1]);
   TcpConnection connection(&driver, receiver.Release());
-  const std::array<char, 5> payload = {{'A', '\0', 'B', static_cast<char>(0xff), 'C'}};
-  Require(::send(sender.Get(), payload.data(), payload.size(), MSG_NOSIGNAL) ==
-              static_cast<ssize_t>(payload.size()), "send binary test payload");
+  // 分帧之后必须凑齐一整帧：32 字节头 + RecordingDriver 要求的 17 字节 body。
+  const std::array<char, 32> head = {{'H'}};
+  const std::array<char, 17> body = {{'A', '\0', 'B', static_cast<char>(0xff), 'C'}};
+  Require(::send(sender.Get(), head.data(), head.size(), MSG_NOSIGNAL) ==
+              static_cast<ssize_t>(head.size()), "send frame header");
+  Require(::send(sender.Get(), body.data(), body.size(), MSG_NOSIGNAL) ==
+              static_cast<ssize_t>(body.size()), "send frame body");
   const int count = connection.Recv();
-  Require(count == static_cast<int>(payload.size()), "successful Recv returns byte count, not zero/EOF");
-  Require(driver.messages.size() == 1 &&
-              driver.messages[0] == std::vector<char>(payload.begin(), payload.end()) &&
+  Require(count > 0, "successful Recv returns the consumed byte count, not zero/EOF");
+  Require(driver.parsed == std::vector<char>(head.begin(), head.end()),
+          "Recv hands exactly one header to ParseHead");
+  // 回调拿到的是整帧：头 + body 连续存放，业务自己按需拆。
+  std::vector<char> expected_frame(head.begin(), head.end());
+  expected_frame.insert(expected_frame.end(), body.begin(), body.end());
+  Require(driver.messages.size() == 1 && driver.messages[0] == expected_frame &&
               driver.message_connections[0] == &connection,
-          "Recv forwards binary payload once with the correct source connection");
+          "Recv forwards the whole frame (head + body) with the correct source connection");
 }
 
 void ConnectionRecvWouldBlock() {
   bool destroyed = false;
-  RecordingDriver driver(destroyed);
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
   const auto pair = CreateSocketPair();
   Socket receiver(pair[0]);
   Socket sender(pair[1]);
@@ -329,7 +354,8 @@ void ConnectionRecvWouldBlock() {
 
 void ConnectionRecvEofHasNoMessage() {
   bool destroyed = false;
-  RecordingDriver driver(destroyed);
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
   const auto pair = CreateSocketPair();
   Socket receiver(pair[0]);
   Socket sender(pair[1]);
@@ -339,9 +365,195 @@ void ConnectionRecvEofHasNoMessage() {
   Require(driver.messages.empty(), "EOF must not be dispatched as an empty business message");
 }
 
+void ConnectionRecvPartialHeadIsBuffered() {
+  bool destroyed = false;
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
+  const auto pair = CreateSocketPair();
+  Socket receiver(pair[0]);
+  Socket sender(pair[1]);
+  TcpConnection connection(&driver, receiver.Release());
+
+  const std::array<char, 32> head = {{'H'}};
+  // 先只发半个头：不能解析、也不能派发，但必须把字节留住。
+  Require(::send(sender.Get(), head.data(), 16, MSG_NOSIGNAL) == 16, "send half of the frame header");
+  connection.Recv();
+  Require(driver.messages.empty(), "a partial header must not reach business");
+  Require(driver.parsed.empty(), "ParseHead must not run before the header is complete");
+
+  // 补齐剩下的半个头 + 整个 body：这一轮应该正好派发一帧。
+  Require(::send(sender.Get(), head.data() + 16, 16, MSG_NOSIGNAL) == 16, "send rest of the frame header");
+  const std::array<char, 17> body = {{'A', '\0', 'B', 'C'}};
+  Require(::send(sender.Get(), body.data(), body.size(), MSG_NOSIGNAL) ==
+              static_cast<ssize_t>(body.size()), "send frame body");
+  const int count = connection.Recv();
+  Require(count > 0, "completing a buffered frame reports progress");
+  std::vector<char> frame(head.begin(), head.end());
+  frame.insert(frame.end(), body.begin(), body.end());
+  Require(driver.messages.size() == 1 && driver.messages[0] == frame,
+          "the buffered half header is joined with the rest and dispatched once");
+}
+
+void ConnectionRecvSplitBody() {
+  bool destroyed = false;
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
+  const auto pair = CreateSocketPair();
+  Socket receiver(pair[0]);
+  Socket sender(pair[1]);
+  TcpConnection connection(&driver, receiver.Release());
+
+  const std::array<char, 32> head = {{'H'}};
+  const std::array<char, 17> body = {{'A', '\0', 'B', 'C'}};
+  Require(::send(sender.Get(), head.data(), head.size(), MSG_NOSIGNAL) ==
+              static_cast<ssize_t>(head.size()), "send frame header");
+  Require(::send(sender.Get(), body.data(), 8, MSG_NOSIGNAL) == 8, "send half of the body");
+  connection.Recv();
+  Require(driver.messages.empty(), "a half body must not be dispatched");
+
+  Require(::send(sender.Get(), body.data() + 8, body.size() - 8, MSG_NOSIGNAL) ==
+              static_cast<ssize_t>(body.size() - 8), "send rest of the body");
+  connection.Recv();
+  std::vector<char> frame(head.begin(), head.end());
+  frame.insert(frame.end(), body.begin(), body.end());
+  Require(driver.messages.size() == 1 && driver.messages[0] == frame,
+          "the body is only dispatched once it is complete");
+}
+
+void DriverUpdateDispatchesTwoFrames() {
+  bool destroyed = false;
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
+  StartDriver(driver);
+  Socket client(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+  ConnectClient(client.Get(), ListenerAddress(driver.ListenerFd()));
+  WaitReadable(driver.ListenerFd());
+  Require(driver.Update() >= 0 && driver.ConnectionCount() == 1, "accept client before sending frames");
+  const int accepted = driver.FirstConnectionFd();
+
+  const std::array<char, 32> head = {{'H'}};
+  const std::array<char, 17> body = {{'A', '\0', 'B', 'C'}};
+  std::vector<char> two_frames;
+  for (int frame = 0; frame < 2; ++frame) {
+    two_frames.insert(two_frames.end(), head.begin(), head.end());
+    two_frames.insert(two_frames.end(), body.begin(), body.end());
+  }
+  Require(::send(client.Get(), two_frames.data(), two_frames.size(), MSG_NOSIGNAL) ==
+              static_cast<ssize_t>(two_frames.size()), "send two frames back to back");
+  WaitReadable(accepted);
+  Require(driver.Update() >= 0, "process one readable event carrying two frames");
+  Require(driver.messages.size() == 2, "a single readable event must dispatch both complete frames");
+  std::vector<char> one_frame(head.begin(), head.end());
+  one_frame.insert(one_frame.end(), body.begin(), body.end());
+  Require(driver.messages[0] == one_frame && driver.messages[1] == one_frame,
+          "each frame is dispatched with its own bytes");
+}
+
+void ConnectionRecvRejectsOversizedBody() {
+  bool destroyed = false;
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
+  // 头的 data_len 指向一个超过连接缓冲长度的 body：必须拒绝，而不是照着它读。
+  driver.body_len_override = 70000;
+  const auto pair = CreateSocketPair();
+  Socket receiver(pair[0]);
+  Socket sender(pair[1]);
+  TcpConnection connection(&driver, receiver.Release());
+
+  const std::array<char, 32> head = {{'H'}};
+  Require(::send(sender.Get(), head.data(), head.size(), MSG_NOSIGNAL) ==
+              static_cast<ssize_t>(head.size()), "send oversized body header");
+  const int count = connection.Recv();
+  Require(count < 0, "an oversized body length must be rejected instead of read into the buffer");
+  Require(driver.messages.empty(), "an oversized frame must not reach business");
+}
+
+void ConnectionSendWritesImmediately() {
+  bool destroyed = false;
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
+  const auto pair = CreateSocketPair();
+  Socket receiver(pair[0]);
+  Socket sender(pair[1]);
+  TcpConnection connection(&driver, receiver.Release());
+
+  std::array<char, 5> payload = {{'h', 'e', 'l', 'l', 'o'}};
+  Require(connection.Send(payload.data(), static_cast<int32_t>(payload.size())) == 0,
+          "a payload that fits the socket buffer is reported as fully sent");
+  std::array<char, 5> got{};
+  Require(::recv(sender.Get(), got.data(), got.size(), 0) == static_cast<ssize_t>(got.size()) &&
+              got == payload,
+          "the peer receives the payload immediately");
+}
+
+void ConnectionTrySendAllWithoutBacklog() {
+  bool destroyed = false;
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
+  const auto pair = CreateSocketPair();
+  Socket receiver(pair[0]);
+  Socket sender(pair[1]);
+  TcpConnection connection(&driver, receiver.Release());
+
+  Require(connection.TrySendAll() == 0,
+          "flushing with nothing buffered reports zero remaining bytes, not an error");
+}
+
+// 把 socket 里当前可读的字节全部读走；遇到 EAGAIN 就停下。
+int32_t DrainAvailable(int fd, std::string* out) {
+  std::array<char, 8192> chunk{};
+  for (;;) {
+    const ssize_t n = ::recv(fd, chunk.data(), chunk.size(), 0);
+    if (n > 0) {
+      out->append(chunk.data(), static_cast<std::size_t>(n));
+      continue;
+    }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      return 0;
+    }
+    return -1;
+  }
+}
+
+void ConnectionSendBuffersAndDeliversUnderBackpressure() {
+  bool destroyed = false;
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
+  const auto pair = CreateSocketPair();
+  Socket receiver(pair[0]);
+  Socket sender(pair[1]);
+  TcpConnection connection(&driver, receiver.Release());
+
+  // 把发送缓冲压小，保证 32KB 一定写不完、必然走写缓冲路径。
+  const int small_buffer = 4096;
+  Require(::setsockopt(sender.Get(), SOL_SOCKET, SO_SNDBUF, &small_buffer, sizeof(small_buffer)) == 0,
+          "shrink the send buffer to force a partial write");
+  std::string payload(32 * 1024, '\0');
+  for (std::size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<char>('a' + (i % 26));
+  }
+
+  int32_t remain = connection.Send(&payload[0], static_cast<int32_t>(payload.size()));
+  Require(remain >= 0, "a partial write must not be reported as an error");
+
+  std::string received;
+  received.reserve(payload.size());
+  int guard = 0;
+  while (received.size() < payload.size() && guard++ < 200000) {
+    Require(DrainAvailable(sender.Get(), &received) == 0, "draining must not fail");
+    if (remain > 0) {
+      remain = connection.TrySendAll();
+      Require(remain >= 0, "flushing must not fail while the peer drains the socket");
+    }
+  }
+  Require(received.size() == payload.size() && received == payload,
+          "every buffered byte arrives in order once the peer drains the socket");
+}
+
 void ConnectionDestructionClosesFd() {
   bool destroyed = false;
-  RecordingDriver driver(destroyed);
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
   const auto pair = CreateSocketPair();
   Socket receiver(pair[0]);
   Socket sender(pair[1]);
@@ -355,7 +567,8 @@ void ConnectionDestructionClosesFd() {
 
 void ConnectionCloseDoesNotCloseReusedFd() {
   bool destroyed = false;
-  RecordingDriver driver(destroyed);
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
   const auto pair = CreateSocketPair();
   Socket receiver(pair[0]);
   Socket sender(pair[1]);
@@ -378,7 +591,8 @@ void ConnectionCloseDoesNotCloseReusedFd() {
 
 void DriverAcceptRegistersConnection() {
   bool destroyed = false;
-  RecordingDriver driver(destroyed);
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
   StartDriver(driver);
   Socket client(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
   ConnectClient(client.Get(), ListenerAddress(driver.ListenerFd()));
@@ -392,7 +606,8 @@ void DriverAcceptRegistersConnection() {
 
 void DriverSocketsAreNonblocking() {
   bool destroyed = false;
-  RecordingDriver driver(destroyed);
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
   StartDriver(driver);
   Socket client(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
   ConnectClient(client.Get(), ListenerAddress(driver.ListenerFd()));
@@ -409,7 +624,8 @@ void DriverSocketsAreNonblocking() {
 
 void DriverDataKeepsConnectionOpen() {
   bool destroyed = false;
-  RecordingDriver driver(destroyed);
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
   StartDriver(driver);
   Socket client(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
   ConnectClient(client.Get(), ListenerAddress(driver.ListenerFd()));
@@ -417,24 +633,31 @@ void DriverDataKeepsConnectionOpen() {
   Require(driver.Update() >= 0 && driver.ConnectionCount() == 1, "accept client before receiving data");
   const int accepted = driver.FirstConnectionFd();
   TcpConnection* connection = driver.ConnectionFor(accepted);
-  const std::array<char, 4> bytes = {{'A', '\0', 'B', 'C'}};
+  // 分帧之后必须发完整帧：32 字节头 + RecordingDriver 要求的 17 字节 body。
+  const std::array<char, 32> head = {{'H'}};
+  const std::array<char, 17> body = {{'A', '\0', 'B', 'C'}};
+  std::vector<char> frame(head.begin(), head.end());
+  frame.insert(frame.end(), body.begin(), body.end());
   for (int round = 0; round < 2; ++round) {
-    Require(::send(client.Get(), bytes.data(), bytes.size(), MSG_NOSIGNAL) ==
-                static_cast<ssize_t>(bytes.size()), "send client payload");
+    Require(::send(client.Get(), head.data(), head.size(), MSG_NOSIGNAL) ==
+                static_cast<ssize_t>(head.size()), "send frame header");
+    Require(::send(client.Get(), body.data(), body.size(), MSG_NOSIGNAL) ==
+                static_cast<ssize_t>(body.size()), "send frame body");
     WaitReadable(accepted);
     Require(driver.Update() >= 0, "process readable connection event");
     Require(driver.ConnectionCount() == 1 && ::fcntl(accepted, F_GETFD) >= 0,
-            "a positive read must not be mistaken for EOF or close the connection");
+            "a complete frame must not be mistaken for EOF or close the connection");
     Require(driver.messages.size() == static_cast<std::size_t>(round + 1) &&
-                driver.messages.back() == std::vector<char>(bytes.begin(), bytes.end()) &&
+                driver.messages.back() == frame &&
                 driver.message_connections.back() == connection,
-            "each read reaches business exactly once with its connection");
+            "each frame reaches business exactly once with its connection");
   }
 }
 
 void DriverEofRemovesConnection() {
   bool destroyed = false;
-  RecordingDriver driver(destroyed);
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
   StartDriver(driver);
   Socket client(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
   ConnectClient(client.Get(), ListenerAddress(driver.ListenerFd()));
@@ -451,64 +674,74 @@ void DriverEofRemovesConnection() {
           "subsequent Update ignores events from the removed connection");
 }
 
-void DriverUpdateRunsOneReadyBatch() {
+void DriverUpdateDoesNotDriveScheduler() {
   bool destroyed = false;
-  RecordingDriver driver(destroyed);
+  tinyco::Scheduler scheduler_task;
+  RecordingDriver driver(destroyed, scheduler_task);
   StartDriver(driver);
   int progress = 0;
-  tinyco::Coroutine coroutine([&] {
+  const int64_t task = driver.AddTask(tinyco::Coroutine::Create([&] {
     ++progress;
     tinyco::Coroutine::Yield();
     ++progress;
-  });
-  driver.AddTask(coroutine);
+  }));
+  // Update 只做 I/O：它自己不会推进任何协程，调度必须由调用方驱动。
   const int first = driver.Update();
-  const bool yielded_once = progress == 1 && coroutine.GetState() == tinyco::Coroutine::State::Suspended;
+  const bool untouched = progress == 0 && driver.TaskState(task) == tinyco::Coroutine::State::Ready;
+  const int32_t ran_once = driver.Tasks().RunOnce();
+  const bool yielded_once = progress == 1 && driver.TaskState(task) == tinyco::Coroutine::State::Suspended;
   const int second = driver.Update();
-  const bool completed = progress == 2 && coroutine.HasFinished();
-  if (!coroutine.HasFinished()) {
-    coroutine.Cancel();
+  const int32_t ran_twice = driver.Tasks().RunOnce();
+  const bool completed = progress == 2 && driver.TaskState(task) == tinyco::Coroutine::State::Finished;
+  if (!completed) {
+    driver.CancelTask(task);
   }
-  Require(first >= 0 && second >= 0 && yielded_once && completed,
-          "each Update runs one ready batch, even when epoll has no events");
+  Require(first >= 0 && second >= 0 && ran_once > 0 && ran_twice > 0 && untouched && yielded_once && completed,
+          "Update must not drive the scheduler; one RunOnce advances exactly one ready batch");
 }
 
 void PacketDefaultValues() {
   Packet packet;
   Require(packet.head.svrtype == 0 && packet.head.svrid == 0 && packet.head.msgid == 0 &&
               packet.head.data_len == 0 && packet.head.uid == 0 && packet.head.seq == 0 &&
-              packet.head.version == 0 && packet.head.reserved == 0,
+              packet.head.version == 0 && packet.head.result == 0,
           "all eight packet header fields default to zero");
-  Require(packet.body.payload.empty(), "new packet has an empty payload");
+  Require(packet.payload == nullptr && packet.payload_len == 0,
+          "new packet has no payload view (fields must be initialized)");
 }
 
 void PacketBinaryPayload() {
-  Packet packet;
   const std::array<char, 6> bytes = {{'A', '\0', 'B', static_cast<char>(0xff), '\0', 'C'}};
-  packet.body.payload.assign(bytes.data(), bytes.size());
-  packet.head.data_len = static_cast<std::int32_t>(packet.body.payload.size());
-  Require(packet.head.data_len == 6 && packet.body.payload.size() == bytes.size(),
+  Packet packet;
+  packet.payload = bytes.data();
+  packet.payload_len = static_cast<std::int32_t>(bytes.size());
+  packet.head.data_len = packet.payload_len;
+  Require(packet.head.data_len == 6 && packet.payload_len == 6,
           "data_len counts payload bytes, including embedded zeroes");
-  Require(std::equal(bytes.begin(), bytes.end(), packet.body.payload.begin()),
-          "packet string preserves arbitrary binary payload bytes");
+  Require(std::equal(bytes.begin(), bytes.end(), packet.payload),
+          "payload view preserves arbitrary binary bytes without copying");
 }
 
-void PacketCopiesOwnPayload() {
+void PacketCopiesView() {
+  std::array<char, 3> bytes = {{'A', '\0', 'B'}};
   Packet original;
   original.head.msgid = 17;
   original.head.data_len = 3;
-  original.head.reserved = 23;
-  original.body.payload.assign("A\0B", 3);
+  original.head.result = 23;
+  original.payload = bytes.data();
+  original.payload_len = 3;
+
+  // Packet 现在是一个视图：拷贝的是头和指针，不是 payload 字节。
   Packet copied = original;
-  copied.body.payload[0] = 'X';
   copied.head.msgid = 19;
-  Require(original.head.msgid == 17 && original.body.payload == std::string("A\0B", 3),
-          "copying a packet creates an independent header and payload");
+  Require(original.head.msgid == 17, "copying a packet keeps the header independent");
+  Require(copied.payload == bytes.data() && copied.payload_len == 3,
+          "copying a packet shares the same payload view");
+
   Packet assigned;
   assigned = original;
-  assigned.body.payload.clear();
-  Require(original.body.payload.size() == 3 && assigned.head.reserved == 23,
-          "packet assignment copies all fields without aliasing payload storage");
+  Require(assigned.head.result == 23 && assigned.payload == bytes.data() && assigned.payload_len == 3,
+          "assignment copies header fields and the payload view");
 }
 
 using PacketHeaderBytes = std::array<unsigned char, 32>;
@@ -540,7 +773,7 @@ class HeaderBoundary {
   ~HeaderBoundary() { ::munmap(mapping_, page_size_ * 2); }
   HeaderBoundary(const HeaderBoundary&) = delete;
   HeaderBoundary& operator=(const HeaderBoundary&) = delete;
-  const char* PlacePrefix(const PacketHeaderBytes& header, std::size_t available) {
+  char* PlacePrefix(const PacketHeaderBytes& header, std::size_t available) {
     Require(available <= header.size(), "packet prefix length within header");
     char* start = boundary_ - available;
     std::copy(header.begin(), header.begin() + available, start);
@@ -554,104 +787,113 @@ class HeaderBoundary {
 };
 
 void ParsePacketEmptyBody() {
-  MyDriver driver("127.0.0.1", 0);
-  const auto header = MakePacketHeader(0);
-  Require(driver.ParseHead(reinterpret_cast<const char*>(header.data()), header.size(), 0) == 32,
-          "eight-field header with empty body is a complete 32-byte frame");
+  tinyco::Scheduler scheduler_driver;
+  MyDriver driver("127.0.0.1", 0, scheduler_driver);
+  auto header = MakePacketHeader(0);
+  Require(driver.ParseHead(reinterpret_cast<char*>(header.data()), header.size()) == 0,
+          "eight-field header with empty body asks for zero body bytes");
 }
 
 void ParsePacketNetworkLength() {
-  MyDriver driver("127.0.0.1", 0);
-  const PacketHeaderBytes fixture = {{
+  tinyco::Scheduler scheduler_driver;
+  MyDriver driver("127.0.0.1", 0, scheduler_driver);
+  PacketHeaderBytes fixture = {{
       0, 0, 0, 0, 0, 0, 0, 0,
       0, 0, 0, 0, 0, 0, 1, 2,
       0, 0, 0, 0, 0, 0, 0, 0,
       0, 0, 0, 0, 0, 0, 0, 0}};
-  Require(driver.ParseHead(reinterpret_cast<const char*>(fixture.data()), fixture.size(), 0) == 290,
-          "network-order data_len 0x00000102 at offset 12 produces frame length 32 + 258");
+  Require(driver.ParseHead(reinterpret_cast<char*>(fixture.data()), fixture.size()) == 258,
+          "network-order data_len 0x00000102 at offset 12 yields 258 body bytes");
   const std::uint32_t lengths[] = {1, 255, 256, 1024};
   for (const auto length : lengths) {
-    const auto header = MakePacketHeader(length);
-    Require(driver.ParseHead(reinterpret_cast<const char*>(header.data()), header.size(), 0) ==
-                static_cast<std::int32_t>(32 + length),
+    auto header = MakePacketHeader(length);
+    Require(driver.ParseHead(reinterpret_cast<char*>(header.data()), header.size()) ==
+                static_cast<std::int32_t>(length),
             "ParseHead converts multi-byte body lengths from network order");
   }
 }
 
 void ParsePacketTruncatedHeader() {
-  MyDriver driver("127.0.0.1", 0);
+  tinyco::Scheduler scheduler_driver;
+  MyDriver driver("127.0.0.1", 0, scheduler_driver);
   HeaderBoundary boundary;
-  const auto header = MakePacketHeader(3);
+  auto header = MakePacketHeader(3);
   for (std::size_t available = 0; available < header.size(); ++available) {
-    const char* prefix = boundary.PlacePrefix(header, available);
-    Require(driver.ParseHead(prefix, static_cast<std::int32_t>(available), 0) == 0,
-            "every incomplete header must wait without reading beyond available bytes");
+    char* prefix = boundary.PlacePrefix(header, available);
+    Require(driver.ParseHead(prefix, static_cast<std::int32_t>(available)) < 0,
+            "an incomplete header must be rejected without reading beyond available bytes");
   }
-  const char* complete = boundary.PlacePrefix(header, header.size());
-  Require(driver.ParseHead(complete, header.size(), 0) == 35,
-          "the reserved field is part of the required 32-byte header");
+  char* complete = boundary.PlacePrefix(header, header.size());
+  Require(driver.ParseHead(complete, header.size()) == 3,
+          "the result field is part of the required 32-byte header");
 }
 
 void ParsePacketBodyNotRequiredForHeader() {
-  MyDriver driver("127.0.0.1", 0);
-  const auto header = MakePacketHeader(3);
+  tinyco::Scheduler scheduler_driver;
+  MyDriver driver("127.0.0.1", 0, scheduler_driver);
+  auto header = MakePacketHeader(3);
   for (std::int32_t available_body = 0; available_body <= 3; ++available_body) {
-    Require(driver.ParseHead(reinterpret_cast<const char*>(header.data()), header.size(), available_body) == 35,
-            "complete header returns expected frame length even when its body is not fully received");
+    Require(driver.ParseHead(reinterpret_cast<char*>(header.data()), header.size()) == 3,
+            "complete header yields the body length even when its body is not fully received");
   }
 }
 
 void ParsePacketUnalignedInput() {
-  MyDriver driver("127.0.0.1", 0);
-  const auto header = MakePacketHeader(3);
+  tinyco::Scheduler scheduler_driver;
+  MyDriver driver("127.0.0.1", 0, scheduler_driver);
+  auto header = MakePacketHeader(3);
   alignas(8) std::array<char, 33> bytes{};
   std::copy(header.begin(), header.end(), bytes.begin() + 1);
   Require(reinterpret_cast<std::uintptr_t>(bytes.data() + 1) % alignof(std::int32_t) != 0,
           "test header is deliberately not integer-aligned");
-  Require(driver.ParseHead(bytes.data() + 1, header.size(), 0) == 35,
+  Require(driver.ParseHead(bytes.data() + 1, header.size()) == 3,
           "header parsing accepts non-aligned byte buffers");
 }
 
 void ParsePacketDoesNotModifyInput() {
-  MyDriver driver("127.0.0.1", 0);
+  tinyco::Scheduler scheduler_driver;
+  MyDriver driver("127.0.0.1", 0, scheduler_driver);
   auto header = MakePacketHeader(3);
   const auto original = header;
   for (int round = 0; round < 2; ++round) {
-    Require(driver.ParseHead(reinterpret_cast<const char*>(header.data()), header.size(), 0) == 35,
-            "repeated parsing produces the same frame length");
+    Require(driver.ParseHead(reinterpret_cast<char*>(header.data()), header.size()) == 3,
+            "repeated parsing produces the same body length");
     Require(header == original, "parsing must not convert network fields in place");
   }
 }
 
 void ParsePacketRejectsNegativeLength() {
-  MyDriver driver("127.0.0.1", 0);
+  tinyco::Scheduler scheduler_driver;
+  MyDriver driver("127.0.0.1", 0, scheduler_driver);
   const std::uint32_t invalid[] = {0xffffffffu, 0x80000000u};
   for (const auto length : invalid) {
-    const auto header = MakePacketHeader(length);
+    auto header = MakePacketHeader(length);
     RequireRejected([&] {
-      return driver.ParseHead(reinterpret_cast<const char*>(header.data()), header.size(), 0);
+      return driver.ParseHead(reinterpret_cast<char*>(header.data()), header.size());
     }, "negative signed data_len must be rejected instead of accepted or treated as a partial header");
   }
 }
 
 void ParsePacketRejectsFrameLengthOverflow() {
-  MyDriver driver("127.0.0.1", 0);
+  tinyco::Scheduler scheduler_driver;
+  MyDriver driver("127.0.0.1", 0, scheduler_driver);
   const std::uint32_t invalid[] = {0x7fffffffu, 0x7fffffe0u};
   for (const auto length : invalid) {
-    const auto header = MakePacketHeader(length);
+    auto header = MakePacketHeader(length);
     RequireRejected([&] {
-      return driver.ParseHead(reinterpret_cast<const char*>(header.data()), header.size(), 0);
+      return driver.ParseHead(reinterpret_cast<char*>(header.data()), header.size());
     }, "32 + data_len must not overflow the signed frame-length return type");
   }
 }
 
 void ParsePacketRejectsInvalidArguments() {
-  MyDriver driver("127.0.0.1", 0);
-  const auto header = MakePacketHeader(0);
-  RequireRejected([&] { return driver.ParseHead(nullptr, 32, 0); },
+  tinyco::Scheduler scheduler_driver;
+  MyDriver driver("127.0.0.1", 0, scheduler_driver);
+  auto header = MakePacketHeader(0);
+  RequireRejected([&] { return driver.ParseHead(static_cast<char*>(nullptr), 32); },
                   "null buffer with non-empty header length must be rejected");
   RequireRejected([&] {
-    return driver.ParseHead(reinterpret_cast<const char*>(header.data()), -1, 0);
+    return driver.ParseHead(reinterpret_cast<char*>(header.data()), -1);
   }, "negative available header length must be rejected");
 }
 
@@ -708,7 +950,7 @@ int main() {
     void (*run)();
   };
   const Test tests[] = {
-      {"configuration preserved", ConfigurationPreserved},
+      {"configuration presult", ConfigurationPresult},
       {"driver interfaces and destruction", DriverInterfacesAndDestruction},
       {"virtual callback arguments", VirtualCallbackArguments},
       {"connection ownership not copyable", ConnectionOwnershipNotCopyable},
@@ -722,16 +964,23 @@ int main() {
       {"connection Recv reports bytes", ConnectionRecvReportsBytes},
       {"connection Recv would block", ConnectionRecvWouldBlock},
       {"connection EOF has no message", ConnectionRecvEofHasNoMessage},
+      {"connection partial head is buffered", ConnectionRecvPartialHeadIsBuffered},
+      {"connection split body waits", ConnectionRecvSplitBody},
+      {"connection rejects oversized body", ConnectionRecvRejectsOversizedBody},
+      {"connection send writes immediately", ConnectionSendWritesImmediately},
+      {"connection flush without backlog", ConnectionTrySendAllWithoutBacklog},
+      {"connection send buffers and delivers", ConnectionSendBuffersAndDeliversUnderBackpressure},
       {"connection destruction closes fd", ConnectionDestructionClosesFd},
       {"connection Close preserves reused fd", ConnectionCloseDoesNotCloseReusedFd},
       {"driver accept registers connection", DriverAcceptRegistersConnection},
       {"driver sockets are nonblocking", DriverSocketsAreNonblocking},
       {"driver data keeps connection open", DriverDataKeepsConnectionOpen},
+      {"driver dispatches two frames", DriverUpdateDispatchesTwoFrames},
       {"driver EOF removes connection", DriverEofRemovesConnection},
-      {"driver Update runs one ready batch", DriverUpdateRunsOneReadyBatch},
+      {"driver Update does not drive scheduler", DriverUpdateDoesNotDriveScheduler},
       {"packet default values", PacketDefaultValues},
       {"packet binary payload", PacketBinaryPayload},
-      {"packet copies own payload", PacketCopiesOwnPayload},
+      {"packet copy is a view", PacketCopiesView},
       {"packet empty body", ParsePacketEmptyBody},
       {"packet network length", ParsePacketNetworkLength},
       {"packet truncated header", ParsePacketTruncatedHeader},

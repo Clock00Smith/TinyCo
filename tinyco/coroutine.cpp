@@ -82,47 +82,48 @@ struct Context {
   uint64_t return_adress;
 };
 thread_local Coroutine* Coroutine::current_ = nullptr;
-int32_t Coroutine::g_co_id_ = 0;
+// int32_t Coroutine::g_co_id_ = 0;
 
 Coroutine* Coroutine::Current() { return current_; }
 Coroutine::Coroutine(std::function<void()> entry, size_t stack_size)
-    : entry_(std::move(entry)), co_id_(g_co_id_++), owner_(std::this_thread::get_id()) {
+    : entry_(std::move(entry)), owner_(std::this_thread::get_id()) {
   if (!entry_) {
     throw std::invalid_argument("entry is null");
   }
   if (stack_size < 65536) {
     throw std::invalid_argument("stack size too small");
   }
+  ctx_ = new CoContext();
   const long page_size_result = ::sysconf(_SC_PAGESIZE);
   const size_t page_size = page_size_result == -1 ? 4096 : page_size_result;
   const size_t max_size = std::numeric_limits<size_t>::max();
   if (stack_size > max_size - (page_size - 1)) {
     throw std::length_error("coroutine stack size overflows");
   }
-  stack_size_ = (stack_size + page_size - 1) / page_size * page_size;
-  map_size_ = stack_size_ + page_size;
-  if (stack_size_ > max_size - page_size) {
+  ctx_->stack_size_ = (stack_size + page_size - 1) / page_size * page_size;
+  ctx_->map_size_ = ctx_->stack_size_ + page_size;
+  if (ctx_->stack_size_ > max_size - page_size) {
     throw std::length_error("coroutine stack size overflows");
   }
-  mapping_addr_ = ::mmap(nullptr, map_size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (mapping_addr_ == MAP_FAILED) {
+  ctx_->mapping_addr_ = ::mmap(nullptr, ctx_->map_size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (ctx_->mapping_addr_ == MAP_FAILED) {
     throw std::bad_alloc();
   }
-  auto res = ::mprotect(mapping_addr_, page_size, PROT_NONE);
+  auto res = ::mprotect(ctx_->mapping_addr_, page_size, PROT_NONE);
   if (res == -1) {
-    ::munmap(mapping_addr_, map_size_);
+    ::munmap(ctx_->mapping_addr_, ctx_->map_size_);
     throw std::system_error(EACCES, std::system_category());
   }
-  auto tmp_mapping_addr_ = reinterpret_cast<uint8_t*>(mapping_addr_);
-  auto top = tmp_mapping_addr_ + map_size_;  // 翻过来
+  auto tmp_mapping_addr_ = reinterpret_cast<uint8_t*>(ctx_->mapping_addr_);
+  auto top = tmp_mapping_addr_ + ctx_->map_size_;  // 翻过来
   tinyco::Context context{};
   __asm__ volatile("stmxcsr %0" : "=m"(context.mxcsr));
   __asm__ volatile("fnstcw %0" : "=m"(context.x87));
   context.r12 = reinterpret_cast<uint64_t>(this);
   context.r13 = reinterpret_cast<uint64_t>(&Coroutine::Entry);
   context.return_adress = reinterpret_cast<uint64_t>(&trampoline);
-  stack_ = reinterpret_cast<void*>(top - sizeof(context));  // 栈顶,塞进去context
-  std::memcpy(stack_, &context, sizeof(context));
+  ctx_->stack_ = reinterpret_cast<void*>(top - sizeof(context));  // 栈顶,塞进去context
+  std::memcpy(ctx_->stack_, &context, sizeof(context));
 
   state_ = State::Ready;
   scheduler_ = nullptr;
@@ -136,13 +137,10 @@ void Coroutine::Resume() {
     state_ = State::Running;
     auto prev = current_;
     current_ = this;
-    swap_context(&caller_stack_, &stack_);
+    swap_context(&ctx_->caller_stack_, &ctx_->stack_);
     current_ = prev;
   } else {
     throw std::logic_error("resume not runable");
-  }
-  if (exception_) {
-    std::rethrow_exception(exception_);
   }
 }
 void Coroutine::Entry(void* co) noexcept {
@@ -151,14 +149,15 @@ void Coroutine::Entry(void* co) noexcept {
     self->entry_();
   } catch (const CoCancel& co_cancel) {
     self->cancel_requested_ = false;
+    self->result_ = 1;
   } catch (...) {
-    self->exception_ = std::current_exception();
+    self->result_ = -1;
   }
 
   self->entry_ = nullptr;
   self->state_ = State::Finished;
 
-  swap_context(&self->stack_, &self->caller_stack_);
+  swap_context(&self->ctx_->stack_, &self->ctx_->caller_stack_);
   std::terminate();
 }
 
@@ -170,8 +169,9 @@ void Coroutine::Yield() {
   if (current_->state_ == State::Running) {
     current_->state_ = State::Suspended;
   }
-  swap_context(&cur_->stack_, &cur_->caller_stack_);
+  swap_context(&cur_->ctx_->stack_, &cur_->ctx_->caller_stack_);
   if (cur_->cancel_requested_) {
+    cur_->state_ = Coroutine::State::Finished;
     throw CoCancel("co cancelled");
   }
 }
@@ -183,14 +183,16 @@ Coroutine::~Coroutine() {
       state_ == State::Waiting) {
     std::terminate();
   }
-  if (mapping_addr_ != nullptr) {
-    ::munmap(mapping_addr_, map_size_);
+  if (scheduler_ == nullptr) {
+    delete ctx_;
   }
 }
-size_t Coroutine::StackSize() const { return stack_size_; }
+
+size_t Coroutine::StackSize() const { return ctx_->stack_size_; }
 Coroutine::State Coroutine::GetState() const { return state_; }
 void Coroutine::SetState(State state) { state_ = state; }
 int32_t Coroutine::GetCoId() const { return co_id_; }
+// 这个感觉可以去掉，不带scheduler的cancel好像没必要
 void Coroutine::Cancel() {
   if (owner_ != std::this_thread::get_id()) {
     throw std::logic_error("cross-thread cancel");
@@ -199,26 +201,28 @@ void Coroutine::Cancel() {
     case State::Ready:
       entry_ = nullptr;
       state_ = State::Finished;
-      if (this->scheduler_ != nullptr) {
-        this->scheduler_->Cancel(*this);
-      }
+      // if (this->scheduler_ != nullptr) {
+      //   this->scheduler_->Cancel(this->co_id_);
+      // }
       break;
     case State::Suspended:
       cancel_requested_ = true;
-      if (this->scheduler_ != nullptr) {
-        this->scheduler_->Cancel(*this);
-      }
+      // if (this->scheduler_ != nullptr) {
+      //   this->scheduler_->Cancel(this->co_id_);
+      // } else {
       Resume();
+      // }
       break;
     case State::Running:
       cancel_requested_ = true;
       break;
     case State::Waiting:
       cancel_requested_ = true;
-      if (this->scheduler_ != nullptr) {
-        this->scheduler_->Cancel(*this);
-      }
+      // if (this->scheduler_ != nullptr) {
+      //   this->scheduler_->Cancel(this->co_id_);
+      // } else {
       Resume();
+      // }
       break;
     case State::Finished:
       break;
@@ -248,8 +252,9 @@ void Coroutine::SleepFor(std::chrono::milliseconds duration) {
   Yield();
 }
 
-  Coroutine* Coroutine::Create(std::function<void()> entry, size_t stack_size ) {
-    return new Coroutine(std::move(entry), stack_size);
-  }
+std::unique_ptr<Coroutine> Coroutine::Create(std::function<void()> entry, size_t stack_size) {
+  return std::make_unique<Coroutine>(std::move(entry), stack_size);
+}
 
+void Coroutine::SetCancelled() { cancel_requested_ = true; }
 }  // namespace tinyco

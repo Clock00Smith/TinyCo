@@ -4,6 +4,7 @@
 #include <functional>
 #include <string>
 #include <thread>
+#include "cocontext.hpp"
 
 namespace tinyco {
 class Scheduler;
@@ -23,7 +24,7 @@ class Coroutine {
   Coroutine(const Coroutine& other) = delete;
   Coroutine& operator=(const Coroutine& other) = delete;
 
-  static Coroutine* Create(std::function<void()> entry, size_t stack_size = 65536);
+  static std::unique_ptr<Coroutine> Create(std::function<void()> entry, size_t stack_size = 65536);
   void Resume();
   void Cancel();
   static void Yield();
@@ -40,31 +41,32 @@ class Coroutine {
   };
   State GetState() const;
   void SetState(State state);
-  void Detach() {scheduler_ = nullptr;}
+  void Detach() { scheduler_ = nullptr; }
+  void SetCancelled();
   int32_t GetCoId() const;
+  int32_t TimerId() const { return timer_id_; }
   std::thread::id GetOwner() const { return owner_; }
 
   Scheduler* scheduler_{nullptr};
   std::chrono::steady_clock::time_point GetDeadLine() const { return sleep_until_; }
+  int32_t Result() const { return result_; }
+
+  int32_t timer_id_{-1};
+  int32_t co_id_{-1};
 
  private:
   std::function<void()> entry_;
   State state_;
 
-  size_t stack_size_;
-  size_t map_size_;
-  int32_t co_id_;
   bool cancel_requested_{false};
+  CoContext* ctx_;
+  // 0 succ, <0 exception, 1 cancelled
+  int32_t result_{0};
 
-  void* stack_;
-  void* caller_stack_;
-  void* mapping_addr_;
   std::thread::id owner_;
 
-  std::exception_ptr exception_;
   std::chrono::steady_clock::time_point sleep_until_;
   static void Entry(void* Coroutine) noexcept;
   static thread_local Coroutine* current_;
-  static int32_t g_co_id_;
 };
 }  // namespace tinyco

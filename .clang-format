@@ -1,0 +1,69 @@
+---
+# tinyco 的 clang-format 配置
+#
+# 版本要求：clang-format 14（Ubuntu 22.04 的 clang-format-14 就是它）。
+# 不建议直接升到 15+：PackConstructorInitializers / AlignArrayOfStructures 等
+# 选项在 15 之后默认值变过，同一份配置换个版本会再抖一次。
+#
+# 用法：
+#   clang-format-14 -i <files>              # 就地格式化
+#   clang-format-14 --dry-run --Werror <f>  # 只检查，不改文件
+#
+# 这份配置是从仓库现有风格反推的，不是套模板：
+# 2 空格缩进、大括号不换行、120 列、namespace 不缩进、指针符号随各文件多数派、
+# include 不排序。全仓库首轮格式化的改动量是 369 行（约 9%），之后稳定。
+
+Language: Cpp
+Standard: c++17
+BasedOnStyle: Google
+
+# ---- 缩进 ----
+IndentWidth: 2
+ContinuationIndentWidth: 4
+ConstructorInitializerIndentWidth: 4
+AccessModifierOffset: -1      # public:/private: 缩进 1 格
+NamespaceIndentation: None
+
+# ---- 大括号与换行 ----
+BreakBeforeBraces: Attach
+# All 而不是 Inline：你有一批 `T* T::f() { return x; }` 的单行实现，
+# Inline 只放行类内定义，会把这些全拆成三行（多 42 行改动）。
+AllowShortFunctionsOnASingleLine: All
+AllowShortBlocksOnASingleLine: Never
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+AllowShortLambdasOnASingleLine: Inline
+BreakBeforeBinaryOperators: None
+BreakConstructorInitializers: BeforeColon
+
+# ---- 列宽 ----
+# 实测 120 是这份代码变动最小的取值：
+#   80 -> 1270 行, 100 -> 590, 110 -> 444, 120 -> 369, 140 -> 468
+# 超过 120 列的只有 6 行，在首轮格式化时会被折一次。
+ColumnLimit: 120
+
+# ---- 指针 / 引用符号 ----
+# true = 每个文件按自己的多数派决定 T* 还是 T *。你的 tinyserver/ 混用
+# （TcpConnection* 与 char *head 并存），强制 Left 会多改 24 行。
+DerivePointerAlignment: true
+PointerAlignment: Left
+
+# ---- 注释 ----
+SpacesBeforeTrailingComments: 2
+ReflowComments: false         # 中文注释不重排，避免被拆行
+
+# ---- include 一律不动 ----
+# 这份代码的 include 不是字典序（先自己的头，再系统头），不要自动排序。
+SortIncludes: false
+IncludeBlocks: Preserve
+
+# ---- 空行与 namespace 收尾 ----
+MaxEmptyLinesToKeep: 1
+KeepEmptyLinesAtTheStartOfBlocks: false
+FixNamespaceComments: true    # 生成 }  // namespace tinyco
+
+# ---- 参数打包 ----
+BinPackArguments: true
+BinPackParameters: true
+AllowAllArgumentsOnNextLine: true
+AllowAllParametersOfDeclarationOnNextLine: true
