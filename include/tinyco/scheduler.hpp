@@ -3,6 +3,7 @@
 #include <map>
 #include <queue>
 #include <vector>
+#include <mutex>
 
 #include "tinyco/coroutine.hpp"
 namespace tinyco {
@@ -25,6 +26,8 @@ class Scheduler {
 
   int32_t Cancel(int32_t coid);
   void Wake(int32_t coid);
+  void PostWake(int32_t coid);
+  void WakeAll();
   Coroutine::State Status(int32_t coid);
 
   bool IsRunning() const;
@@ -38,6 +41,10 @@ class Scheduler {
   std::map<int32_t, std::unique_ptr<Coroutine>> coroutines_;
   // std::vector<int32_t> coroutines_{};
   std::priority_queue<Timer, std::vector<Timer>, std::greater<Timer>> timers_{};
+
+  std::vector<int32_t> wake_list_;
+  std::vector<int32_t> wake_buff_;
+  std::mutex wake_mu_;
 
   std::thread::id owner_;
   bool running_{false};

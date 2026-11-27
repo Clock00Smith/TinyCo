@@ -4,8 +4,7 @@
 
 namespace tinydb {
 
-PgDb::PgDb(const std::string& cfg, int32_t worker_threads_num, std::shared_ptr<tinyco::Scheduler> sche)
-    : sche_(sche) {
+PgDb::PgDb(const std::string& cfg, int32_t worker_threads_num, std::shared_ptr<tinyco::Scheduler> sche) : sche_(sche) {
   pg_cfg_ = cfg;
   worker_num_ = worker_threads_num;
   jobs_.sche = sche;
@@ -34,9 +33,9 @@ int32_t PgDb::Worker::Init(JobQueue& jobs) {
       std::cout << "Connected to " << conn_->dbname() << std::endl;
     }
     pqxx::nontransaction tx(*conn_);
-    tx.exec("SET statement_timeout = 3000");                      // 单条语句最多 3s
-    tx.exec("SET lock_timeout = 2000");                           // 等锁最多 2s
-    tx.exec("SET idle_in_transaction_session_timeout = 10000");   // 事务开着不干活最多 10s
+    tx.exec("SET statement_timeout = 3000");                     // 单条语句最多 3s
+    tx.exec("SET lock_timeout = 2000");                          // 等锁最多 2s
+    tx.exec("SET idle_in_transaction_session_timeout = 10000");  // 事务开着不干活最多 10s
   } catch (const std::exception& e) {
     std::cerr << "Connection failed: " << e.what() << std::endl;
     return 1;
@@ -62,7 +61,7 @@ int32_t PgDb::Worker::Init(JobQueue& jobs) {
         std::cerr << "job threw unknown" << std::endl;
       }
       *job.rc_out = rc;
-      jobs_->sche->Wake(job.co_id_);
+      jobs_->sche->PostWake(job.co_id_);
     }
   });
   return 0;
@@ -96,14 +95,14 @@ int32_t PgDb::Load(const std::string& table, int64_t key, std::string& data) {
   (void)table;
   (void)key;
   (void)data;
-  return kDbError;  
+  return kDbError;
 }
 
 int32_t PgDb::Save(const std::string& table, int64_t key, const std::string& data) {
   (void)table;
   (void)key;
   (void)data;
-  return kDbError;  
+  return kDbError;
 }
 
 }  // namespace tinydb

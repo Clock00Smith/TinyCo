@@ -35,6 +35,8 @@ int32_t Scheduler::RunOnce() {
   int32_t lord_num = 0;
   std::vector<int32_t> finished;
 
+  WakeAll();
+
   auto run_one = [&](Coroutine* coroutine) {
     lord_num++;
     coroutine->Resume();
@@ -166,12 +168,27 @@ int32_t Scheduler::Cancel(int32_t coid) {
   return 0;
 }
 
+void Scheduler::WakeAll() {
+  {
+    std::unique_lock<std::mutex> lock(wake_mu_);
+    std::swap(wake_list_, wake_buff_);
+  }
+  for (auto coid : wake_buff_) {
+    Wake(coid);
+  }
+  wake_buff_.clear();
+}
+
 void Scheduler::Wake(int32_t coid) {
   auto itr = coroutines_.find(coid);
   if (itr == coroutines_.end()) {
     return;
   }
   itr->second->Wake();
+}
+void Scheduler::PostWake(int32_t coid) {
+  std::unique_lock<std::mutex> lock(wake_mu_);
+  wake_list_.emplace_back(coid);
 }
 
 Coroutine::State Scheduler::Status(int32_t coid) {

@@ -250,5 +250,9 @@ void Coroutine::Block() {
   cur->SetState(State::Blocked);
 }
 
-void Coroutine::Wake() { this->SetState(State::Suspended); }
+void Coroutine::Wake() {
+  if (state_ == State::Blocked) {
+    SetState(State::Suspended);
+  }
+}
 }  // namespace tinyco
