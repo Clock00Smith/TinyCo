@@ -1,7 +1,9 @@
 #pragma once
+#include <cstdint>
+#include <map>
 #include <queue>
 #include <vector>
-#include <map>
+
 #include "tinyco/coroutine.hpp"
 namespace tinyco {
 class Scheduler {
@@ -20,19 +22,27 @@ class Scheduler {
   void Run();
   int32_t RunOnce();
   int32_t Add(std::unique_ptr<Coroutine> coroutine);
+
   int32_t Cancel(int32_t coid);
+  void Wake(int32_t coid);
   Coroutine::State Status(int32_t coid);
 
   bool IsRunning() const;
+
+  size_t CoCount() const { return coroutines_.size(); }
+  int64_t LastTickUs() const { return last_tick_us_; }
+  int64_t MaxTickUs() const { return max_tick_us_; }
 
  private:
   int32_t task_id{0};
   std::map<int32_t, std::unique_ptr<Coroutine>> coroutines_;
   // std::vector<int32_t> coroutines_{};
   std::priority_queue<Timer, std::vector<Timer>, std::greater<Timer>> timers_{};
-  std::map<int32_t, bool> cancelled_tasks_;
+
   std::thread::id owner_;
   bool running_{false};
+  int64_t last_tick_us_{0};
+  int64_t max_tick_us_{0};
   static int32_t g_timer_id_;
   static int32_t g_co_id_;
 };

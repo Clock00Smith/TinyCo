@@ -19,7 +19,11 @@ int32_t TcpConnection::Recv() {
   char* buff = buff_;
   int32_t recv_len = 0;
   int32_t res = 0;
+  int32_t frames = 0;
   for (;;) {
+    if (frames >= MAX_FRAMES_PER_RECV) {
+      break;
+    }
     if (body_len_ < 0) {
       res = ::recv(fd_, buff + cur_buff_len_, driver_->HeadLen() - cur_buff_len_, 0);
       // 完整的头
@@ -36,6 +40,7 @@ int32_t TcpConnection::Recv() {
             driver_->OnMsg(this, buff, cur_buff_len_);
             cur_buff_len_ = 0;
             body_len_ = -1;
+            ++frames;
           }
         }
       } else if (res == 0) {
@@ -65,6 +70,7 @@ int32_t TcpConnection::Recv() {
           driver_->OnMsg(this, buff, driver_->HeadLen() + body_len_);
           cur_buff_len_ = 0;
           body_len_ = -1;
+          ++frames;
         }
       } else if (res == 0) {
         // 读到一个不完整的就eof了
@@ -85,10 +91,13 @@ int32_t TcpConnection::Recv() {
       }
     }
   }
+  // 只因到量而退出循环：已经收过至少一帧，recv_len 一定 > 0，
+  // 返回正值让 Update 知道这不是 EOF。
+  return recv_len;
 }
 
 // 返回还没发的数量
-int32_t TcpConnection::Send(char* data, int32_t len) {
+int32_t TcpConnection::Send(const char* data, int32_t len) {
   if (wbuff_len_ != 0) {
     if (wbuff_len_ + len > MAX_BUFFER_SIZE) {
       return -1;

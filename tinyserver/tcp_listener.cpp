@@ -1,6 +1,7 @@
 #include "tinyserver/tcp_listener.hpp"
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <netinet/tcp.h>
 #include <unistd.h>
 
 namespace tinyserver {
@@ -44,6 +45,9 @@ int32_t TcpListener::Accept(int& client_fd) {
   if (conn_fd < 0) {
     return -1;
   }
+  // 忘了这玩意
+  int nodelay = 1;
+  setsockopt(conn_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 
   client_fd = conn_fd;
   return 0;

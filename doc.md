@@ -1,17 +1,18 @@
 # 随机生成名字
 
 # TODO
-[] TCP
+[x] TCP
 [] Logger + ErrorCode
 [] Signal + Shutdown
 [] GeneralTimer + TimeoutClose
-[] Dispatcher
+[x] Dispatcher
 [] Config
 [] Monitor
-[] Coroutine
+[x] Coroutine
 [] Redis
 [] Mongo 
 [] lua
-[] protobuf
+[x] protobuf
 [] etcd? i have use zookeeper before
-[] postgres?
+[x] postgres, coroutine todo
+[x] ws

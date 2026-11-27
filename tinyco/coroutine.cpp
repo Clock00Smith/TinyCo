@@ -90,30 +90,16 @@ Coroutine::Coroutine(std::function<void()> entry, size_t stack_size)
   if (!entry_) {
     throw std::invalid_argument("entry is null");
   }
-  if (stack_size < 65536) {
+  if (stack_size < StackPool::kPooledStackSize) {
     throw std::invalid_argument("stack size too small");
   }
   ctx_ = new CoContext();
-  const long page_size_result = ::sysconf(_SC_PAGESIZE);
-  const size_t page_size = page_size_result == -1 ? 4096 : page_size_result;
-  const size_t max_size = std::numeric_limits<size_t>::max();
-  if (stack_size > max_size - (page_size - 1)) {
-    throw std::length_error("coroutine stack size overflows");
-  }
-  ctx_->stack_size_ = (stack_size + page_size - 1) / page_size * page_size;
-  ctx_->map_size_ = ctx_->stack_size_ + page_size;
-  if (ctx_->stack_size_ > max_size - page_size) {
-    throw std::length_error("coroutine stack size overflows");
-  }
-  ctx_->mapping_addr_ = ::mmap(nullptr, ctx_->map_size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  if (ctx_->mapping_addr_ == MAP_FAILED) {
-    throw std::bad_alloc();
-  }
-  auto res = ::mprotect(ctx_->mapping_addr_, page_size, PROT_NONE);
-  if (res == -1) {
-    ::munmap(ctx_->mapping_addr_, ctx_->map_size_);
-    throw std::system_error(EACCES, std::system_category());
-  }
+
+  ctx_->costack_ = StackPool::GetInstance().Acquire(stack_size);
+  ctx_->stack_ = ctx_->costack_->stack_;
+  ctx_->stack_size_ = ctx_->costack_->stack_size_;
+  ctx_->mapping_addr_ = ctx_->costack_->mapping_addr_;
+  ctx_->map_size_ = ctx_->costack_->map_size_;
   auto tmp_mapping_addr_ = reinterpret_cast<uint8_t*>(ctx_->mapping_addr_);
   auto top = tmp_mapping_addr_ + ctx_->map_size_;  // 翻过来
   tinyco::Context context{};
@@ -193,6 +179,7 @@ Coroutine::State Coroutine::GetState() const { return state_; }
 void Coroutine::SetState(State state) { state_ = state; }
 int32_t Coroutine::GetCoId() const { return co_id_; }
 // 这个感觉可以去掉，不带scheduler的cancel好像没必要
+// 感觉cancel本身就没啥必要？啥时候会kill一个coroutine呢？
 void Coroutine::Cancel() {
   if (owner_ != std::this_thread::get_id()) {
     throw std::logic_error("cross-thread cancel");
@@ -257,4 +244,11 @@ std::unique_ptr<Coroutine> Coroutine::Create(std::function<void()> entry, size_t
 }
 
 void Coroutine::SetCancelled() { cancel_requested_ = true; }
+
+void Coroutine::Block() {
+  auto cur = current_;
+  cur->SetState(State::Blocked);
+}
+
+void Coroutine::Wake() { this->SetState(State::Suspended); }
 }  // namespace tinyco

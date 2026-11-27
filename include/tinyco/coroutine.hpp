@@ -27,17 +27,20 @@ class Coroutine {
   static std::unique_ptr<Coroutine> Create(std::function<void()> entry, size_t stack_size = 65536);
   void Resume();
   void Cancel();
+  void Wake();
   static void Yield();
   static Coroutine* Current();
   static void SleepFor(std::chrono::milliseconds duration);
+  static void Block();
   size_t StackSize() const;
   bool HasFinished() const;
   enum class State {
-    Ready,
-    Running,
-    Suspended,
-    Finished,
-    Waiting,
+    Ready, // 新建的
+    Running, // 在跑的
+    Suspended, // 主动yield挂起
+    Finished, // 跑完了
+    Waiting, // wait计时器
+    Blocked, // io block或者别的，反正等待wake拉起来
   };
   State GetState() const;
   void SetState(State state);
