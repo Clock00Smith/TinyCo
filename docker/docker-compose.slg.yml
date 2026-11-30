@@ -1,0 +1,50 @@
+name: slg
+
+# slg 的容器栈：pg + 应用。
+#   docker compose up -d --build       （在仓库根目录执行：docker compose -f docker/docker-compose.yml ...）
+#   docker compose down                （保留数据卷）
+#   docker compose down -v             （连数据一起删）
+#
+#   slg-pg  -> 宿主 127.0.0.1:5432
+#   slg     -> 宿主 127.0.0.1:8081
+services:
+  slg-pg:
+    image: postgres:17
+    container_name: slg-pg
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: dev
+      POSTGRES_DB: game
+      TZ: Asia/Shanghai
+      PGDATA: /var/lib/postgresql/data/pgdata
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - slg_pgdata:/var/lib/postgresql/data
+      - ./init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d game"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    restart: unless-stopped
+
+  slg:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: slg
+    environment:
+      TINYCO_WS_IP: 0.0.0.0
+      TINYCO_WS_PORT: "8081"
+      TINYCO_PG_DSN: "host=slg-pg port=5432 dbname=game user=postgres password=dev"
+      TZ: Asia/Shanghai
+    ports:
+      - "127.0.0.1:8081:8081"
+    depends_on:
+      slg-pg:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  slg_pgdata:

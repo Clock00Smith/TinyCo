@@ -1,0 +1,8 @@
+build/
+.git/
+.vscode/
+py/__pycache__/
+*.tgz
+*.png
+*.log
+compile_commands.json

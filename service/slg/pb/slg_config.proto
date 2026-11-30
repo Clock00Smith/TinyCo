@@ -1,0 +1,6 @@
+syntax = "proto3";
+
+message MapConfig {
+    int32 w = 1 [json_name = "w"];
+    int32 h = 2 [json_name = "h"];
+}
