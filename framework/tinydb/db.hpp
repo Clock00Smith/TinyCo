@@ -17,6 +17,7 @@ enum : int32_t {
   kDbConnLost = -6,   // 连接断开，需要重连
   kDbDuplicate = -7,  // sqlstate 23505：唯一键冲突
   kDbConflict = -8,   // sqlstate 40001 / 40P01：并发冲突，可以整个事务重试
+  kUnPackErr = -9,
 };
 
 class DB {

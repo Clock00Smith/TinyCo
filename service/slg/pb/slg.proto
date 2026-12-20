@@ -82,6 +82,7 @@ message RoleRes {
   int64 grain_yield = 10 [json_name = "grain_yield"];
   int64 gold_yield  = 11 [json_name = "gold_yield"];
   int64 depot_capacity = 12 [json_name = "depot_capacity"];  // 1e11 级，必须 int64
+  int64 last_settle_ts = 13 [json_name = "last_settle_ts"]; // 上次结算的时间
 }
 
 // 角色

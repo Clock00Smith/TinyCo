@@ -22,9 +22,10 @@
 #include "tinyco/stack_pool.hpp"
 #include "service/slg/data/map_store.hpp"
 #include "service/slg/data/player_store.hpp"
+#include "server.hpp"
 
 namespace {
-
+// 感觉好丑，凑合先
 void RunBlocking(tinyco::Scheduler& scheduler, const std::function<void()>& fn) {
   bool done = false;
   auto co = tinyco::Coroutine::Create([&]() {
@@ -64,7 +65,7 @@ int main() {
   tinyco::StackPool::GetInstance().SetCapacityAndPrepare(256);
 
   auto scheduler = std::make_shared<tinyco::Scheduler>();
-  // 默认只听回环（本机开发）；容器里要绑 0.0.0.0，用环境变量覆盖。
+  // 按127吧，等cfg接了再改了
   const char* ws_ip_env = std::getenv("TINYCO_WS_IP");
   const char* ws_port_env = std::getenv("TINYCO_WS_PORT");
   const std::string ws_ip = ws_ip_env != nullptr ? ws_ip_env : "127.0.0.1";
@@ -81,7 +82,7 @@ int main() {
   const char* dsn_env = std::getenv("TINYCO_PG_DSN");
   const std::string dsn =
       dsn_env != nullptr ? std::string(dsn_env)
-                         : "host=localhost port=5432 dbname=game user=postgres password=dev";
+                         : "host=127.0.0.1 port=5432 dbname=game user=postgres password=dev";
   auto pgdb = std::make_shared<tinydb::PgDb>(dsn, 1, scheduler);
   ret = pgdb->Init();
   if (ret != 0) {
@@ -115,6 +116,8 @@ int main() {
 
   auto cityFacilitiesHandler = tinyserver::MakeJsonHandler(std::make_shared<slg::CityFacilitiesHandler>(game, ps));
   driver.RegName("city.facilities", cityFacilitiesHandler);
+  auto cityUpFacilityHandler = tinyserver::MakeJsonHandler(std::make_shared<slg::CityUpFacilityHandler>(game, ps));
+  driver.RegName("city.upFacility", cityUpFacilityHandler);
 
   auto nationHandler = std::make_shared<slg::NationHandler>(game);
   driver.RegName("nationMap.config", nationHandler);
@@ -126,6 +129,24 @@ int main() {
   }
 
   for (;;) {
+    // tick 的时候加个elapse，TODO了
+    game->Tick();
+
+    // 到点升级完成的设施：tick 里只改内存，这里丢给协程写库，
+    // 不在 tick 里同步等 DB；没有变化就什么都不做。
+    auto done = game->playerMgr()->TakeFacilityDone();
+    if (!done.empty()) {
+      auto co = tinyco::Coroutine::Create([done = std::move(done), ps]() {
+        for (const auto& fac : done) {
+          const int32_t rc = ps->SaveFacility(fac.city_id, fac.type, fac.level, 0);
+          if (rc != tinydb::kDbOk) {
+            std::cout << "SaveFacility failed " << rc << std::endl;
+          }
+        }
+      });
+      scheduler->Add(std::move(co));
+    }
+
     const int n = driver.Update() + scheduler->RunOnce();
     if (n == 0) {
       usleep(1000);

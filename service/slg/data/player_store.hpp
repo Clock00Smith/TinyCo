@@ -40,6 +40,16 @@ class PlayerStore {
 
   int32_t LoadCity(int64_t uid, int32_t city_id, City& city);
 
+  // 进服/资源变动节点：把当前资源写回 role_res
+  int32_t SaveRoleRes(int64_t rid, const RoleRes& res);
+
+  // 升级完成节点：写回一条设施的等级和 up_time
+  int32_t SaveFacility(int64_t city_id, int32_t type, int32_t level, int64_t up_time);
+
+  // 升级开始节点：设施的 up_time + 扣完的资源，一个事务里写
+  int32_t SaveFacilityUpgrade(int64_t rid, int64_t city_id, int32_t type,
+                              int64_t up_time, const RoleRes& res);
+
  private:
   std::shared_ptr<tinydb::PgDb> db_;
 };

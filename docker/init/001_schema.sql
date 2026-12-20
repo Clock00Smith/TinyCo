@@ -22,7 +22,8 @@ CREATE TABLE role_res (
   wood_yield bigint NOT NULL DEFAULT 0, iron_yield bigint NOT NULL DEFAULT 0,
   stone_yield bigint NOT NULL DEFAULT 0, grain_yield bigint NOT NULL DEFAULT 0,
   gold_yield  bigint NOT NULL DEFAULT 0,
-  depot_capacity bigint NOT NULL DEFAULT 100000000000
+  depot_capacity bigint NOT NULL DEFAULT 100000000000,
+  last_settle_ts bigint NOT NULL DEFAULT 0 -- 原版居然是全部存内存里面的，也太雷霆
 );
 
 -- 城池 + 设施

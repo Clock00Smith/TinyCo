@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "service/slg/data/db_defs.hpp"  // slg::pbu
+#include "tinyutil/time_util.hpp"
 
 namespace slg {
 namespace {
@@ -33,6 +34,12 @@ constexpr int16_t kInitFacilityTypes[] = {1};
 constexpr int32_t kPlaceAttempts = 16;
 
 // ---------------------------------------------------------------- SQL 片段
+// role_res 整行写回：$1 = rid，后面依次是资源、产量、容量、结算时间。
+const std::string kUpdateRoleResSql =
+    "UPDATE role_res SET wood = $2, iron = $3, stone = $4, grain = $5, gold = $6, "
+    "decree = $7, wood_yield = $8, iron_yield = $9, stone_yield = $10, "
+    "grain_yield = $11, gold_yield = $12, depot_capacity = $13, "
+    "last_settle_ts = $14 WHERE rid = $1";
 // role_res 这一段 enter 和 myProperty 共用，字段名（json key）必须和
 // slg.proto 里 RoleRes 各字段的 json_name 完全一致。
 const std::string kRoleResJson =
@@ -41,7 +48,7 @@ const std::string kRoleResJson =
     "  'grain', rr.grain, 'gold', rr.gold, 'decree', rr.decree,"
     "  'wood_yield', rr.wood_yield, 'iron_yield', rr.iron_yield,"
     "  'stone_yield', rr.stone_yield, 'grain_yield', rr.grain_yield,"
-    "  'gold_yield', rr.gold_yield, 'depot_capacity', rr.depot_capacity)";
+    "  'gold_yield', rr.gold_yield, 'depot_capacity', rr.depot_capacity, 'last_settle_ts', rr.last_settle_ts)";
 
 const std::string kEnterSql =
     "SELECT jsonb_build_object("
@@ -54,6 +61,7 @@ const std::string kEnterSql =
     "FROM roles r JOIN role_res rr ON rr.rid = r.rid "
     "WHERE r.uid = $1";
 
+// 这些也是巨丑无比，先凑合后面改去mongodb
 const std::string kMyPropertySql =
     "SELECT jsonb_build_object("
     "  " +
@@ -91,13 +99,16 @@ const std::string kMyPropertySql =
 // 跑一条"返回 payload 列"的查询，并把 JSON 交给回调。
 // 返回码直接透传（kDbNotFound / kDbTimeout / kDbError ……）。
 int32_t QueryPayload(tinydb::PgDb& db, const std::string& sql, int64_t uid,
-                     const std::function<void(const std::string&)>& on_payload) {
+                     const std::function<int32_t(const std::string&)>& on_payload) {
   pqxx::row row;
-  const int32_t rc = db.QueryOne(sql, row, uid);
+  int32_t rc = db.QueryOne(sql, row, uid);
   if (rc != tinydb::kDbOk) {
     return rc;
   }
-  on_payload(row["payload"].as<std::string>());
+  rc = on_payload(row["payload"].as<std::string>());
+  if (rc != tinydb::kDbOk) {
+    return rc;
+  }
   return tinydb::kDbOk;
 }
 
@@ -129,6 +140,7 @@ int32_t PlayerStore::CreateRole(int64_t uid, const std::shared_ptr<Role>& role, 
   if (role == nullptr) {
     return tinydb::kDbBadArg;
   }
+  auto now = tinyutil::TimeUtil::NowMs();
 
   return db_->RunInTxn([&](pqxx::work& tx) -> int32_t {
     // 1角色
@@ -145,7 +157,10 @@ int32_t PlayerStore::CreateRole(int64_t uid, const std::shared_ptr<Role>& role, 
     role->set_uid(uid);
 
     // 2资源
-    tx.exec_params("INSERT INTO role_res (rid) VALUES ($1)", rid);
+    tx.exec_params(
+        "INSERT INTO role_res (rid, wood_yield, iron_yield, stone_yield, grain_yield, gold_yield, last_settle_ts) VALUES ($1, $2, $3, "
+        "$4, $5, $6, $7)",
+        rid, 10000, 10000, 10000, 10000, 10000, now);
 
     // 3主城
     const int64_t city_id = rid * kIdStride + kIdCityMain;
@@ -166,7 +181,8 @@ int32_t PlayerStore::CreateRole(int64_t uid, const std::shared_ptr<Role>& role, 
     // 4设施
     tx.exec_params(
         "INSERT INTO city_facilities (city_id, type, level, up_time)"
-        " SELECT $1, t, 0, 0 FROM unnest(ARRAY[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25]) AS "
+        " SELECT $1, t, 0, 0 FROM unnest(ARRAY[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25]) "
+        "AS "
         "t;",
         city_id);
     // 5军队
@@ -192,25 +208,27 @@ int32_t PlayerStore::CreateRole(int64_t uid, const std::shared_ptr<Role>& role, 
 }
 
 int32_t PlayerStore::LoadEnterData(int64_t uid, RoleEnterServerRes* res, std::string* payload) {
-  return QueryPayload(*db_, kEnterSql, uid, [&](const std::string& json) {
+  return QueryPayload(*db_, kEnterSql, uid, [&](const std::string& json) -> int32_t {
     if (payload != nullptr) {
       *payload = json;
     }
     if (res != nullptr) {
-      // 解析失败不影响回包：payload 本身已经是对的
-      pbu::JsonStringToMessage(json, res);
+      // 现在影响了，因为得用这个更新game的内存
+      return pbu::JsonStringToMessage(json, res).ok() ? tinydb::kDbOk : tinydb::kUnPackErr;
     }
+    return tinydb::kDbOk;
   });
 }
 
 int32_t PlayerStore::LoadMyProperty(int64_t uid, RoleMyPropertyRes* res, std::string* payload) {
-  return QueryPayload(*db_, kMyPropertySql, uid, [&](const std::string& json) {
+  return QueryPayload(*db_, kMyPropertySql, uid, [&](const std::string& json) -> int32_t {
     if (payload != nullptr) {
       *payload = json;
     }
     if (res != nullptr) {
-      pbu::JsonStringToMessage(json, res);
+      return pbu::JsonStringToMessage(json, res).ok() ? tinydb::kDbOk : tinydb::kUnPackErr;
     }
+    return tinydb::kDbOk;
   });
 }
 
@@ -231,6 +249,49 @@ int32_t PlayerStore::LoadCity(int64_t uid, int32_t city_id, City& city) {
   }
   city.setFacilities(std::move(facs));
   return 0;
+}
+
+int32_t PlayerStore::SaveRoleRes(int64_t rid, const RoleRes& res) {
+  int64_t affected = 0;
+  const int32_t rc = db_->Exec(
+      kUpdateRoleResSql, affected, rid, res.wood(), res.iron(), res.stone(),
+      res.grain(), res.gold(), res.decree(), res.wood_yield(), res.iron_yield(),
+      res.stone_yield(), res.grain_yield(), res.gold_yield(),
+      res.depot_capacity(), res.last_settle_ts());
+  if (rc != tinydb::kDbOk) {
+    return rc;
+  }
+  return affected == 0 ? tinydb::kDbNotFound : tinydb::kDbOk;
+}
+
+int32_t PlayerStore::SaveFacility(int64_t city_id, int32_t type, int32_t level,
+                                  int64_t up_time) {
+  int64_t affected = 0;
+  const int32_t rc = db_->Exec(
+      "UPDATE city_facilities SET level = $1, up_time = $2"
+      " WHERE city_id = $3 AND type = $4",
+      affected, level, up_time, city_id, type);
+  if (rc != tinydb::kDbOk) {
+    return rc;
+  }
+  return affected == 0 ? tinydb::kDbNotFound : tinydb::kDbOk;
+}
+
+int32_t PlayerStore::SaveFacilityUpgrade(int64_t rid, int64_t city_id, int32_t type,
+                                         int64_t up_time, const RoleRes& res) {
+  return db_->RunInTxn([&](pqxx::work& tx) -> int32_t {
+    auto fac = tx.exec_params(
+        "UPDATE city_facilities SET up_time = $1 WHERE city_id = $2 AND type = $3",
+        up_time, city_id, type);
+    if (fac.affected_rows() == 0) {
+      return tinydb::kDbNotFound;
+    }
+    tx.exec_params(kUpdateRoleResSql, rid, res.wood(), res.iron(), res.stone(),
+                   res.grain(), res.gold(), res.decree(), res.wood_yield(),
+                   res.iron_yield(), res.stone_yield(), res.grain_yield(),
+                   res.gold_yield(), res.depot_capacity(), res.last_settle_ts());
+    return tinydb::kDbOk;
+  });
 }
 
 }  // namespace slg

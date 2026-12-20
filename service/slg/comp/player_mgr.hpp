@@ -33,6 +33,15 @@ class PlayerMgr : public GameComp {
     }
     return itr->second;
   }
+  std::vector<Player::FacilityDone> TakeFacilityDone() {
+    std::vector<Player::FacilityDone> out;
+    for (auto& itr : players_) {
+      auto one = itr.second->TakeFacilityDone();
+      out.insert(out.end(), one.begin(), one.end());
+    }
+    return out;
+  }
+
   std::shared_ptr<Player> GetPlayerByConnId(int32_t conn_id) {
     auto itr = player_conns_.find(conn_id);
     if (itr == player_conns_.end()) {
